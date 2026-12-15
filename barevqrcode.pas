@@ -6,8 +6,7 @@ interface
 
 uses Classes;
 
-{ Renders a UTF-8 payload as a PNG QR code using FPC's pure-Pascal QR and
-  PNG implementations. }
+{ Renders a UTF-8 payload as a PNG QR code. Border is measured in QR modules. }
 function QRCodePNG(const Payload: string; PixelSize, Border: Integer): string;
 
 implementation
@@ -29,7 +28,7 @@ begin
   try
     Generator.ErrorCorrectionLevel := EccMEDIUM;
     Generator.PixelSize := PixelSize;
-    Generator.Border := Border;
+    Generator.Border := Border * PixelSize;
     Generator.Generate(UTF8String(Payload));
     if not Generator.SaveToStream(Stream, Writer) then
       raise Exception.Create('Cannot generate QR code');

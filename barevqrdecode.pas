@@ -21,9 +21,10 @@ function DecodeQRContactImage(const ImageData: string;
 
 implementation
 
-uses Classes, Math, BarevPictures, FPImage, FPReadPNG, FPReadJPEG,
+uses Classes, Math, Generics.Collections, BarevPictures, FPImage, FPReadPNG, FPReadJPEG,
   ZXing.Types, ZXing.RGBLuminanceSource, ZXing.HybridBinarizer,
-  ZXing.BinaryBitmap, ZXing.QrCode.QRCodeReader, ZXing.ReadResult;
+  ZXing.BinaryBitmap, ZXing.DecodeHintType, ZXing.QrCode.QRCodeReader,
+  ZXing.ReadResult;
 
 type
   TByteArray = TArray<Byte>;
@@ -31,6 +32,7 @@ type
 const
   MaxQRSourceSide = 4096;
   MaxQRScanSide = 2048;
+  ReducedQRScanSide = 1024;
   MaxQRJPEGSide = 8192;
   MaxQRJPEGPixels = 32 * 1024 * 1024;
 
@@ -70,39 +72,58 @@ begin
   end;
 end;
 
-function RGBPixels(const Image: TFPCompactImgRGBA8Bit;
+function Luminance(const Color: TFPColor): Integer; inline;
+begin
+  Result := (77 * Color.Red + 150 * Color.Green + 29 * Color.Blue) shr 16;
+end;
+
+function ScanPixels(const Image: TFPCompactImgRGBA8Bit; MaxSide: Integer;
   out Width, Height: Integer): TByteArray;
 var
-  X, Y, SourceX, SourceY, Offset: Integer;
-  Color: TFPColor;
+  X, Y, SourceX, SourceY, NextX, NextY, XF, YF, Top, Bottom: Integer;
 begin
   Result := nil;
   Width := Image.Width;
   Height := Image.Height;
-  if (Width > MaxQRScanSide) or (Height > MaxQRScanSide) then
+  if (Width > MaxSide) or (Height > MaxSide) then
   begin
     if Width >= Height then
     begin
-      Width := MaxQRScanSide;
-      Height := Max(1, Image.Height * MaxQRScanSide div Image.Width);
+      Width := MaxSide;
+      Height := Max(1, Image.Height * MaxSide div Image.Width);
     end else
     begin
-      Height := MaxQRScanSide;
-      Width := Max(1, Image.Width * MaxQRScanSide div Image.Height);
+      Height := MaxSide;
+      Width := Max(1, Image.Width * MaxSide div Image.Height);
     end;
   end;
-  SetLength(Result, Width * Height * 3);
+  SetLength(Result, Width * Height);
+  if (Width = Image.Width) and (Height = Image.Height) then
+  begin
+    for Y := 0 to Height - 1 do
+      for X := 0 to Width - 1 do
+        Result[Y * Width + X] := Luminance(Image.Colors[X, Y]);
+    Exit;
+  end;
+  { Filter the reduced image to suppress aliasing from the photographed
+    display's pixel grid. The fractional weights use units of 1/256 pixel. }
   for Y := 0 to Height - 1 do
   begin
-    SourceY := Min(Image.Height - 1, Y * Image.Height div Height);
+    YF := (2 * Y + 1) * Image.Height * 128 div Height - 128;
+    SourceY := YF shr 8;
+    NextY := Min(Image.Height - 1, SourceY + 1);
+    YF := YF and 255;
     for X := 0 to Width - 1 do
     begin
-      SourceX := Min(Image.Width - 1, X * Image.Width div Width);
-      Offset := (Y * Width + X) * 3;
-      Color := Image.Colors[SourceX, SourceY];
-      Result[Offset] := Color.Red shr 8;
-      Result[Offset + 1] := Color.Green shr 8;
-      Result[Offset + 2] := Color.Blue shr 8;
+      XF := (2 * X + 1) * Image.Width * 128 div Width - 128;
+      SourceX := XF shr 8;
+      NextX := Min(Image.Width - 1, SourceX + 1);
+      XF := XF and 255;
+      Top := Luminance(Image.Colors[SourceX, SourceY]) * (256 - XF) +
+        Luminance(Image.Colors[NextX, SourceY]) * XF;
+      Bottom := Luminance(Image.Colors[SourceX, NextY]) * (256 - XF) +
+        Luminance(Image.Colors[NextX, NextY]) * XF;
+      Result[Y * Width + X] := (Top * (256 - YF) + Bottom * YF) shr 16;
     end;
   end;
 end;
@@ -113,18 +134,22 @@ var
   Binarizer: THybridBinarizer;
   Bitmap: TBinaryBitmap;
   QRReader: TQRCodeReader;
+  Hints: TDictionary<TDecodeHintType, TObject>;
   Decoded: TReadResult;
 begin
   Source := nil;
   Binarizer := nil;
   Bitmap := nil;
+  Hints := nil;
   Result := '';
   QRReader := TQRCodeReader.Create;
   try
-    Source := TRGBLuminanceSource.Create(Pixels, Width, Height, TBitmapFormat.RGB24);
+    Source := TRGBLuminanceSource.Create(Pixels, Width, Height, TBitmapFormat.Gray8);
     Binarizer := THybridBinarizer.Create(Source);
     Bitmap := TBinaryBitmap.Create(Binarizer);
-    Decoded := QRReader.Decode(Bitmap);
+    Hints := TDictionary<TDecodeHintType, TObject>.Create;
+    Hints.Add(TDecodeHintType.TRY_HARDER, nil);
+    Decoded := QRReader.Decode(Bitmap, Hints);
     if Decoded <> nil then
       try
         Result := Decoded.Text;
@@ -132,6 +157,7 @@ begin
         Decoded.Free;
       end;
   finally
+    Hints.Free;
     QRReader.Free;
     Bitmap.Free;
     Binarizer.Free;
@@ -139,24 +165,32 @@ begin
   end;
 end;
 
+function ScanImage(const Image: TFPCompactImgRGBA8Bit; MaxSide: Integer): string;
+var
+  Pixels: TByteArray;
+  Width, Height, I: Integer;
+begin
+  Pixels := ScanPixels(Image, MaxSide, Width, Height);
+  Result := DecodePixels(Pixels, Width, Height);
+  if Result = '' then
+  begin
+    for I := 0 to High(Pixels) do Pixels[I] := not Pixels[I];
+    Result := DecodePixels(Pixels, Width, Height);
+  end;
+end;
+
 function DecodeQRCodeImage(const ImageData: string): string;
 var
   Image: TFPCompactImgRGBA8Bit;
-  Pixels: TByteArray;
-  Width, Height, I: Integer;
 begin
   try
     Image := LoadImage(ImageData);
     try
-      Pixels := RGBPixels(Image, Width, Height);
+      Result := ScanImage(Image, MaxQRScanSide);
+      if (Result = '') and (Max(Image.Width, Image.Height) > ReducedQRScanSide) then
+        Result := ScanImage(Image, ReducedQRScanSide);
     finally
       Image.Free;
-    end;
-    Result := DecodePixels(Pixels, Width, Height);
-    if Result = '' then
-    begin
-      for I := 0 to High(Pixels) do Pixels[I] := not Pixels[I];
-      Result := DecodePixels(Pixels, Width, Height);
     end;
   except
     on E: EBarevQRDecode do raise;
