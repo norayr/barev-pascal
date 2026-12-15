@@ -124,6 +124,19 @@ engine's writable Android services directory. The Android application ID is
 Android debug signing and supports ARMv7 and ARM64 from Android 7 (API 24).
 The bundled DejaVu Sans license is in `app/data/DejaVu-LICENSE.txt`.
 
+#### Moving from `am.norayr.barev.preview`
+
+Install the migration APK over the old preview without uninstalling it.
+Android accepts the update only when both APKs use the same signing key.
+Open **Barev migration → Backup**, save an encrypted `.barev` file,
+then open **Restore encrypted backup** in an empty `am.norayr.barev`
+profile. Verify the restored identity and conversations before removing
+the old preview. Restoring does not merge profiles.
+
+To package the migration APK locally, build the Android preview first,
+then run `bash build/android-preview.sh build/android --migration` with
+the same debug signing key as the old preview.
+
 #### Unsigned Android APK
 
 The unsigned build uses the pinned engine sources and compiles OpenSSL,
