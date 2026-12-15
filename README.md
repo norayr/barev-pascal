@@ -164,6 +164,24 @@ bash build/android-unsigned.sh build/android
 
 The unsigned APK is written to `build/android/barev-unsigned.apk`.
 
+#### Signed Google Play bundle
+
+The Play release is an Android App Bundle. Keep its upload keystore and password
+outside the repository. By default, `build/android-play.sh` reads them from
+`~/.local/share/barev/play-upload/upload.p12` and
+`~/.local/share/barev/play-upload/upload.password`. Set `BAREV_KEY_DIR`,
+`BAREV_KEYSTORE`, `BAREV_KEY_ALIAS`, and `BAREV_KEY_PASSWORD_FILE` to use a
+different private key location.
+
+```sh
+bash build/android-play.sh build/android 0.2 2
+```
+
+The version and version code must match `app/CastleEngineManifest.xml`. The
+signed bundle is written to `build/android/barev-VERSION-VERSION_CODE.aab`.
+The script builds the release from source, signs only the final bundle, and
+verifies the JAR signature without placing passwords in generated files.
+
 ## Overview
 
 Barev enables direct messaging between nodes on Yggdrasil networks without central servers, using a "one pipe per buddy" connection model.

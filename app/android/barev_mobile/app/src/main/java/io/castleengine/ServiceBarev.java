@@ -9,8 +9,12 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.MediaStore;
+import android.view.View;
 import android.widget.Toast;
 import androidx.core.content.FileProvider;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
@@ -37,6 +41,27 @@ public final class ServiceBarev extends ServiceAbstract {
     private int exportRequestCode;
     public ServiceBarev(MainActivity activity) { super(activity); }
     @Override public String getName() { return "barev_mobile"; }
+
+    @Override public void onCreate() {
+        super.onCreate();
+        /* This service is created after ServiceMiscellaneous, so this listener
+           replaces its system-bar listener with the same reporting plus the
+           on-screen keyboard inset. The application draws edge-to-edge, so the
+           keyboard must be reserved by the game UI instead of resizing the view. */
+        View decor = getActivity().getWindow().getDecorView();
+        ViewCompat.setOnApplyWindowInsetsListener(decor, (view, insets) -> {
+            Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
+            int keyboard = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom;
+            messageSend(new String[]{"safe-borders",
+                Integer.toString(bars.top),
+                Integer.toString(bars.right),
+                Integer.toString(bars.bottom),
+                Integer.toString(bars.left)
+            });
+            messageSend(new String[]{"keyboard-inset", Integer.toString(keyboard)});
+            return WindowInsetsCompat.CONSUMED;
+        });
+    }
 
     private String address() {
         try {

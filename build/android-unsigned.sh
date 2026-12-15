@@ -2,8 +2,25 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-libs=$(realpath "${1:?usage: android-unsigned.sh native-library-directory [output-apk]}")
-output=$(realpath -m "${2:-$root/build/android/barev-unsigned.apk}")
+libs=$(realpath "${1:?usage: android-unsigned.sh native-library-directory [output] [apk|bundle]}")
+format=${3:-apk}
+case "$format" in
+  apk|bundle) ;;
+  *) echo 'usage: android-unsigned.sh native-library-directory [output] [apk|bundle]' >&2; exit 2 ;;
+esac
+if [[ $# -gt 3 ]]; then
+  echo 'usage: android-unsigned.sh native-library-directory [output] [apk|bundle]' >&2
+  exit 2
+fi
+if [[ $# -lt 2 ]]; then
+  if [[ $format == bundle ]]; then
+    output="$root/build/android/barev-unsigned.aab"
+  else
+    output="$root/build/android/barev-unsigned.apk"
+  fi
+else
+  output=$(realpath -m "$2")
+fi
 engine="$root/third_party/castle-engine"
 stage=$(mktemp -d "${TMPDIR:-/tmp}/barev-unsigned.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -64,5 +81,11 @@ cd castle-engine-output/android/project
 # The Pascal build and staged libraries supply all native targets.
 sed -i -e '/^        externalNativeBuild {/,/^        }/d' \
   -e '/^    externalNativeBuild {/,/^    }/d' app/build.gradle
-"${GRADLE:-gradle}" assembleRelease
-install -D app/build/outputs/apk/release/app-release-unsigned.apk "$output"
+gradle=${GRADLE:-gradle}
+if [[ $format == bundle ]]; then
+  "$gradle" :app:bundleRelease
+  install -D app/build/outputs/bundle/release/app-release.aab "$output"
+else
+  "$gradle" :app:assembleRelease
+  install -D app/build/outputs/apk/release/app-release-unsigned.apk "$output"
+fi

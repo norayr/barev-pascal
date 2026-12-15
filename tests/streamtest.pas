@@ -151,6 +151,14 @@ begin
       A.Poll(P);
       B.Poll(P);
     until A.Authenticated and B.Authenticated;
+    Deliver('<message to="'+Bob+'" from="'+Alice+'" type="chat">'+
+      '<composing xmlns="http://jabber.org/protocol/chatstates"/></message>',seMessage);
+    Check((P.ChatState = 'composing') and (P.Body = '') and not P.Handled,
+      'composing chat state');
+    Deliver('<message to="'+Bob+'" from="'+Alice+'" type="chat">'+
+      '<active xmlns="http://jabber.org/protocol/chatstates"/></message>',seMessage);
+    Check((P.ChatState = 'active') and (P.Body = '') and not P.Handled,
+      'active chat state');
     Deliver('<message><html xmlns="http://jabber.org/protocol/xhtml-im"><body xmlns="http://www.w3.org/1999/xhtml">'+
       '<img src="cid:'+CID+'"/></body></html></message>',seMessage);
     { The first request on a new stream is bi1. Place the forged result ahead

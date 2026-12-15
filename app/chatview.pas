@@ -25,6 +25,11 @@ const
   SaveFileAction = PictureAction + 40;
 
 type
+  TBarevEdit = class(TCastleEdit)
+  public
+    function Press(const Event: TInputPressRelease): Boolean; override;
+  end;
+
   TPage = (pgSetup, pgContacts, pgIdentity, pgAdd, pgScan, pgVerify, pgRemove,
     pgChat, pgPicture, pgError, pgBackup, pgRestore, pgQR);
   TAction = (acBack, acSetup, acAdd, acIdentity, acCompare, acApprove, acSend,
@@ -53,6 +58,8 @@ type
     Before, Oldest: Int64;
     Dirty, Background, Editing: Boolean;
     W, H: Single;
+    LastPixelsWidth: Cardinal;
+    AndroidScale, KeyboardInset: Single;
     procedure Switch(ToPage: TPage);
     procedure Connect;
     procedure Incoming(Sender: TObject);
@@ -383,17 +390,38 @@ begin
   Result := Grouped(Copy(Fingerprint(Key), 8, 64));
 end;
 
+function TBarevEdit.Press(const Event: TInputPressRelease): Boolean;
+{$ifdef android}
+var
+  HadKeyboard: Boolean;
+{$endif}
+begin
+  {$ifdef android}
+  HadKeyboard := Container.ForceCaptureInput = Self;
+  {$endif}
+  Result := inherited Press(Event);
+  {$ifdef android}
+  { Some IMEs hide the keyboard without notifying Castle, leaving this edit as
+    the keyboard target. Tapping the already focused edit then does nothing. }
+  if HadKeyboard and (Container.ForceCaptureInput = Self) and
+    Event.IsMouseButton(TCastleMouseButton.buttonLeft) then
+    Container.ShowOnScreenKeyboard(Self, Text, PasswordChar <> #0);
+  {$endif}
+end;
+
 procedure TChatView.Start;
 begin
   inherited;
-  ChatEdit := TCastleEdit.Create(Self);
+  ChatEdit := TBarevEdit.Create(Self);
   ChatEdit.AutoSizeHeight := False;
   StyleEdit(ChatEdit, 'Write a message', 4096);
+  ChatEdit.KeepInFront := True;
   ChatEdit.Exists := False;
-  BackupEdit := TCastleEdit.Create(Self);
+  BackupEdit := TBarevEdit.Create(Self);
   BackupEdit.AutoSizeHeight := False;
   StyleEdit(BackupEdit, 'Backup password', 1024);
   BackupEdit.PasswordChar := '*';
+  BackupEdit.KeepInFront := True;
   BackupEdit.Exists := False;
   {$ifdef android}Messaging.OnReceive.Add(@Received);{$endif}
   try
@@ -506,6 +534,7 @@ end;
 function TChatView.Received(const Parts: TCastleStringList; const Data: TMemoryStream): Boolean;
 var
   Bytes: string;
+  Inset: Single;
 begin
   if Parts.Count = 0 then Exit(False);
   Result := True;
@@ -575,6 +604,12 @@ begin
     except
       on E: Exception do Notice := E.Message;
     end;
+  end else if Parts[0] = 'keyboard-inset' then
+  begin
+    Inset := 0;
+    if (Parts.Count > 1) and (Container.UIScale > 0) then
+      Inset := StrToIntDef(Parts[1], 0) / Container.UIScale;
+    KeyboardInset := Inset;
   end else if Parts[0] = 'barev-host' then
   begin
     if (Page = pgSetup) and (Parts.Count > 1) and (BarevHost(Parts[1]) <> '') then
@@ -897,7 +932,7 @@ end;
 
 procedure TChatView.Input(Index: Integer; X,Y,AW: Single; const Hint: string);
 begin
-  Edits[Index] := TCastleEdit.Create(Dynamic);
+  Edits[Index] := TBarevEdit.Create(Dynamic);
   with Edits[Index] do
   begin
     Text := Fields[Index];
@@ -918,7 +953,7 @@ begin
   ChatEdit.Translation := Vector2(X,Y);
   if not ChatEdit.Focused and (ChatEdit.Text <> Fields[3]) then
     ChatEdit.Text := Fields[3];
-  InsertFront(ChatEdit);
+  InsertFrontIfNotExists(ChatEdit);
 end;
 
 procedure TChatView.ScrollBox(Y1, Y2: Single);
@@ -982,17 +1017,22 @@ var
   ImageIndex, FileIndex, Percent: Integer;
   OpenButton: TCastleButton;
   Direct: TDirectReceiver;
+  {$ifdef android}Kb: Single;{$endif}
 begin
   TextAt(Self,84,H-31,18,ShortText(Nick(Peer),Trunc((W-175)/12)),White);
   TextAt(Self,84,H-51,13,Session.Status(Peer),Mint);
   Button(Self,W-82,H-54,76,44,'Key',Ord(acEdit));
   ShowPicture(Self,Session.AvatarPreview(Peer),W-133,H-55,44);
-  Button(Self,8,{$ifdef android}32{$else}12{$endif},60,42,'Image',Ord(acPicture),True);
-  ChatInput(74,{$ifdef android}32{$else}12{$endif},W-168);
-  Button(Self,W-86,{$ifdef android}32{$else}12{$endif},74,40,'Send',Ord(acSend));
   {$ifdef android}
-  ChatBottom := 86;
+  Kb := KeyboardInset;
+  Button(Self,8,32+Kb,60,42,'Image',Ord(acPicture),True);
+  ChatInput(74,32+Kb,W-168);
+  Button(Self,W-86,32+Kb,74,40,'Send',Ord(acSend));
+  ChatBottom := 86+Kb;
   {$else}
+  Button(Self,8,12,60,42,'Image',Ord(acPicture),True);
+  ChatInput(74,12,W-168);
+  Button(Self,W-86,12,74,40,'Send',Ord(acSend));
   ChatBottom := 66;
   {$endif}
   Offer := Session.OfferSize(Peer);
@@ -1185,7 +1225,7 @@ begin
         BackupEdit.Height := 46;
         BackupEdit.Translation := Vector2(20,H-248);
         BackupEdit.Exists := True;
-        InsertFront(BackupEdit);
+        InsertFrontIfNotExists(BackupEdit);
         Button(Self,20,H-345,W-40,48,'Create encrypted backup',Ord(acSaveBackup));
       end;
     pgRestore:
@@ -1198,7 +1238,7 @@ begin
         BackupEdit.Height := 46;
         BackupEdit.Translation := Vector2(20,H-273);
         BackupEdit.Exists := True;
-        InsertFront(BackupEdit);
+        InsertFrontIfNotExists(BackupEdit);
         Button(Self,20,H-370,W-40,48,'Restore backup',Ord(acImportBackup));
       end;
     pgQR:
@@ -1266,9 +1306,15 @@ var
   Scale: Single;
 begin
   inherited;
-  if Container.PixelsWidth = 0 then Exit;
+  if (Container.PixelsWidth = 0) or (Container.PixelsHeight = 0) then Exit;
   {$ifdef android}
-  Scale := Min(Container.PixelsWidth/390, Container.PixelsHeight/655);
+  { Keep the scale stable while the keyboard changes only the window height. }
+  if LastPixelsWidth <> Container.PixelsWidth then
+  begin
+    LastPixelsWidth := Container.PixelsWidth;
+    AndroidScale := Min(Container.PixelsWidth/390, Container.PixelsHeight/655);
+  end;
+  Scale := AndroidScale;
   {$else}
   Scale := Min(1.0, Min(Container.PixelsWidth/355, Container.PixelsHeight/570));
   {$endif}
