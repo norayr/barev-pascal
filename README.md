@@ -124,6 +124,33 @@ engine's writable Android services directory. The Android application ID is
 Android debug signing and supports ARMv7 and ARM64 from Android 7 (API 24).
 The bundled DejaVu Sans license is in `app/data/DejaVu-LICENSE.txt`.
 
+#### Unsigned Android APK
+
+The unsigned build uses the pinned engine sources and compiles OpenSSL,
+SQLite and FreeType from source. It also needs Gradle 9.8.2, `patch`,
+and the GNU Arm and AArch64 binutils (`binutils-arm-linux-gnueabi` and
+`binutils-aarch64-linux-gnu` on Debian). Use a clean
+[Free Pascal 3.2.2 source checkout](https://gitlab.com/freepascal.org/fpc/source/-/tree/0d122c49534b480be9284c21bd60b53d99904346)
+and these source archives:
+
+- [OpenSSL 3.5.9](https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz)
+- [SQLite 3.53.4](https://www.sqlite.org/2026/sqlite-src-3530400.zip)
+- [FreeType for Android](https://codeload.github.com/castle-engine/android-freetype/tar.gz/d74caec3849ee600ccb4f0366d9fd01fcf740008)
+
+From the repository root, with the submodule initialized and `ANDROID_HOME`
+and `JAVA_HOME` set:
+
+```sh
+bash build/android-compiler.sh /path/to/fpc-source build/android/toolchain
+export PATH="$PWD/build/android/toolchain/bin:$PATH"
+bash build/android-openssl.sh /path/to/openssl-3.5.9.tar.gz build/android
+bash build/android-sqlite.sh /path/to/sqlite-src-3530400.zip build/android
+bash build/android-freetype.sh /path/to/android-freetype.tar.gz build/android
+bash build/android-unsigned.sh build/android
+```
+
+The unsigned APK is written to `build/android/barev-unsigned.apk`.
+
 ## Overview
 
 Barev enables direct messaging between nodes on Yggdrasil networks without central servers, using a "one pipe per buddy" connection model.
