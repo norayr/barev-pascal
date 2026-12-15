@@ -66,7 +66,7 @@ function ResolveIPv6Address(const Address: string): string;
 implementation
 
 uses
-  StrUtils;
+  StrUtils, BarevSocket;
 
 { TBarevSocketManager }
 
@@ -144,7 +144,9 @@ begin
   // Set non-blocking mode
   if not SetNonBlocking(FListenSocket6) then
   begin
-    Log('WARN', 'Failed to set listen socket to non-blocking mode');
+    Log('ERROR', 'Cannot make listener nonblocking');
+    StopListening;
+    Exit;
   end;
 
   FListenSocket := FListenSocket6;
@@ -200,7 +202,11 @@ begin
   if ClientAddr = '' then
     ClientAddr := '(unknown)';
 
-  SetNonBlocking(Result);
+  if not SetNonBlocking(Result) then
+  begin
+    CloseSocket(Result);
+    Exit(-1);
+  end;
 
   Log('INFO', 'Accepted connection from ' + ClientAddr + ':' + IntToStr(ClientPort));
 end;
@@ -223,7 +229,8 @@ begin
   // Set non-blocking before connect
   if not SetNonBlocking(Result) then
   begin
-    Log('WARN', 'Failed to set socket to non-blocking before connect');
+    CloseSocket(Result);
+    Exit(-1);
   end;
 
   // Prepare address structure
@@ -247,13 +254,13 @@ begin
   end;
 
   // Initiate connection (non-blocking, will return immediately)
-  ConnectResult := fpConnect(Result, @Addr, SizeOf(Addr));
+  ConnectResult := SocketConnect(Result, Addr);
 
   if ConnectResult < 0 then
   begin
     {$IFDEF UNIX}
     // EINPROGRESS is expected for non-blocking connect
-    if SocketError = ESysEINPROGRESS then
+    if LastSocketError = ESysEINPROGRESS then
     begin
       Log('INFO', 'Connection to ' + IPv6Addr + ':' + IntToStr(Port) + ' in progress');
       Exit; // Return socket, caller will check for completion
@@ -261,7 +268,7 @@ begin
     {$ENDIF}
 
     Log('ERROR', 'Failed to connect to ' + IPv6Addr + ':' + IntToStr(Port) +
-        ': ' + IntToStr(SocketError));
+        ': ' + IntToStr(LastSocketError));
     CloseSocket(Result);
     Exit(-1);
   end;
@@ -379,16 +386,16 @@ begin
 
   while TotalSent < DataLen do
   begin
-    JustSent := fpSend(Socket, BytesToSend + TotalSent, DataLen - TotalSent, 0);
+    JustSent := SocketWriteBytes(Socket, BytesToSend + TotalSent, DataLen - TotalSent);
 
     if JustSent < 0 then
     begin
       {$IFDEF UNIX}
-      if (SocketError = ESysEAGAIN) or (SocketError = ESysEWOULDBLOCK) then
+      if (LastSocketError = ESysEAGAIN) or (LastSocketError = ESysEWOULDBLOCK) then
         Break; // Would block, return what we sent so far
       {$ENDIF}
 
-      Log('ERROR', 'Send failed: ' + IntToStr(SocketError));
+      Log('ERROR', 'Send failed: ' + IntToStr(LastSocketError));
       Exit(-1);
     end
     else if JustSent = 0 then
@@ -410,16 +417,16 @@ begin
 
   if Socket < 0 then Exit;
 
-  BytesRead := fpRecv(Socket, @Buffer[0], RECV_BUFFER_SIZE, 0);
+  BytesRead := SocketReadBytes(Socket, @Buffer[0], RECV_BUFFER_SIZE);
 
   if BytesRead < 0 then
   begin
     {$IFDEF UNIX}
-    if (SocketError = ESysEAGAIN) or (SocketError = ESysEWOULDBLOCK) then
+    if (LastSocketError = ESysEAGAIN) or (LastSocketError = ESysEWOULDBLOCK) then
       Exit(0); // No data available, this is normal
     {$ENDIF}
 
-    Log('ERROR', 'Receive failed: ' + IntToStr(SocketError));
+    Log('ERROR', 'Receive failed: ' + IntToStr(LastSocketError));
     Exit(-1);
   end
   else if BytesRead = 0 then

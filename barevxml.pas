@@ -257,17 +257,13 @@ end;
 function BuildPing(const FromJID, ToJID, PingID: string): string;
 var
   Builder: TXMLBuilder;
-  PingBuilder: TXMLBuilder;
   Attrs: TXMLAttributeArray;
   PingAttrs: TXMLAttributeArray;
 begin
   Builder := TXMLBuilder.Create;
-  PingBuilder := TXMLBuilder.Create;
   try
-    // Build ping child element
     SetLength(PingAttrs, 1);
     PingAttrs[0] := MakeAttribute('xmlns', PING_NAMESPACE);
-    PingBuilder.AddEmptyElement('ping', PingAttrs);
     
     // Build IQ wrapper
     SetLength(Attrs, 4);
@@ -277,13 +273,12 @@ begin
     Attrs[3] := MakeAttribute('to', ToJID);
     
     Builder.StartElement('iq', Attrs);
-    Builder.AddText(PingBuilder.ToString);
+    Builder.AddEmptyElement('ping', PingAttrs);
     Builder.EndElement('iq');
     
     Result := Builder.ToString;
   finally
     Builder.Free;
-    PingBuilder.Free;
   end;
 end;
 
@@ -544,6 +539,7 @@ function MakeAttributes(const Names, Values: array of string): TXMLAttributeArra
 var
   i, Count: Integer;
 begin
+  Result := nil;
   Count := Length(Names);
   if Count > Length(Values) then
     Count := Length(Values);

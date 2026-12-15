@@ -10,7 +10,7 @@ unit BarevTypes;
 interface
 
 uses
-  Classes, SysUtils, Sockets;
+  Classes, SysUtils, Sockets, BarevStream, BarevTLS;
 
 const
   { Protocol constants }
@@ -43,8 +43,8 @@ type
     csDisconnected,
     csConnecting,
     csStreamInit,          // Waiting for stream headers
-    csAuthenticated,       // Stream established
-    csOnline               // Presence exchanged, ready for chat
+    csAuthenticated,       // Pinned TLS and SASL EXTERNAL completed
+    csOnline               // Legacy chat stream
   );
 
   { Buddy status }
@@ -86,6 +86,8 @@ type
     FStatus: TBuddyStatus;
     FStatusMessage: string;
     FConnection: TBarevConnection;
+    FPin: TBarevKey;
+    FPinned: Boolean;
     FLastActivity: TDateTime;
     FPingFailures: Integer;
     FAvatarHash: string;       // SHA1 hash of avatar
@@ -93,8 +95,10 @@ type
     FAvatarMimeType: string;   // MIME type of avatar (e.g., image/png)
     FAvatarPath: string;       // Local filesystem path to saved avatar
   public
+    AvatarPreview: string;
     constructor Create(const ANick, AIPv6: string; APort: Word = BAREV_DEFAULT_PORT);
     destructor Destroy; override;
+    procedure PinKey(const Key: TBarevKey);
 
     property Nick: string read FNick;
     property IPv6Address: string read FIPv6Address;
@@ -103,6 +107,8 @@ type
     property Status: TBuddyStatus read FStatus write FStatus;
     property StatusMessage: string read FStatusMessage write FStatusMessage;
     property Connection: TBarevConnection read FConnection write FConnection;
+    property Pinned: Boolean read FPinned;
+    property Pin: TBarevKey read FPin;
     property LastActivity: TDateTime read FLastActivity write FLastActivity;
     property PingFailures: Integer read FPingFailures write FPingFailures;
     property AvatarHash: string read FAvatarHash write FAvatarHash;
@@ -117,24 +123,21 @@ type
     FSocket: TSocket;
     FBuddy: TBarevBuddy;
     FState: TConnectionState;
-    FRecvBuffer: string;
-    FSendBuffer: string;
-    FStreamStartSent: Boolean;
-    FStreamStartReceived: Boolean;
+    FStream: TBarevStream;
     FLastPingID: string;
     FLastPingTime: TDateTime;
     FWeInitiated: Boolean;     // Did we initiate this connection?
   public
-    constructor Create(ABuddy: TBarevBuddy; ASocket: TSocket; AWeInitiated: Boolean);
+    AvatarID, ExpectedPhoto: string;
+    AvatarDeadline, TypingUntil, PauseAt, RepeatAt: QWord;
+    constructor Create(ABuddy: TBarevBuddy; ASocket: TSocket; AWeInitiated: Boolean;
+      const LocalJID: string; const Seed: TBarevKey);
     destructor Destroy; override;
 
     property Socket: TSocket read FSocket;
     property Buddy: TBarevBuddy read FBuddy;
     property State: TConnectionState read FState write FState;
-    property RecvBuffer: string read FRecvBuffer write FRecvBuffer;
-    property SendBuffer: string read FSendBuffer write FSendBuffer;
-    property StreamStartSent: Boolean read FStreamStartSent write FStreamStartSent;
-    property StreamStartReceived: Boolean read FStreamStartReceived write FStreamStartReceived;
+    property Stream: TBarevStream read FStream;
     property LastPingID: string read FLastPingID write FLastPingID;
     property LastPingTime: TDateTime read FLastPingTime write FLastPingTime;
     property WeInitiated: Boolean read FWeInitiated;
@@ -152,15 +155,11 @@ function ComputeSHA1Hash(const Data: string): string;
 implementation
 
 uses
-  DateUtils, SHA1;
+  DateUtils, SHA1, BarevAddress;
 
 function NormalizeIPv6(const S: string): string;
-var
-  a: in6_addr;
 begin
-  // Convert text -> binary -> text using the SAME formatter as accept() uses
-  a := StrToNetAddr6(S);
-  Result := NetAddrToStr6(a);
+  Result := BarevHost(S);
 end;
 
 { TBarevBuddy }
@@ -190,25 +189,36 @@ begin
   inherited;
 end;
 
+procedure TBarevBuddy.PinKey(const Key: TBarevKey);
+begin
+  if Assigned(FConnection) then
+    raise EBarevTLS.Create('Disconnect before changing a contact key');
+  FPin := Key;
+  FPinned := True;
+end;
+
 { TBarevConnection }
 
-constructor TBarevConnection.Create(ABuddy: TBarevBuddy; ASocket: TSocket; AWeInitiated: Boolean);
+constructor TBarevConnection.Create(ABuddy: TBarevBuddy; ASocket: TSocket; AWeInitiated: Boolean;
+  const LocalJID: string; const Seed: TBarevKey);
 begin
   inherited Create;
   FBuddy := ABuddy;
   FSocket := ASocket;
   FWeInitiated := AWeInitiated;
   FState := csConnecting;
-  FRecvBuffer := '';
-  FSendBuffer := '';
-  FStreamStartSent := False;
-  FStreamStartReceived := False;
+  if ABuddy.Pinned then
+    FStream := TBarevStream.CreatePinned(ASocket, not AWeInitiated, LocalJID,
+      ABuddy.JID, Seed, ABuddy.Pin)
+  else
+    FStream := TBarevStream.Create(ASocket, not AWeInitiated, LocalJID, ABuddy.JID);
   FLastPingID := '';
   FLastPingTime := 0;
 end;
 
 destructor TBarevConnection.Destroy;
 begin
+  FStream.Free;
   if FSocket <> -1 then
   begin
     CloseSocket(FSocket);
@@ -258,31 +268,8 @@ begin
 end;
 
 function IsYggdrasilAddress(const Address: string): Boolean;
-var
-  FirstHextet: string;
-  HexValue: Integer;
-  ColonPos: Integer;
 begin
-  Result := False;
-
-  // Yggdrasil addresses start with 0x0200-0x03FF range
-  // Examples: 201:..., 202:..., 300:..., 3ff:...
-  if Address = '' then Exit;
-
-  // Find the first colon
-  ColonPos := Pos(':', Address);
-  if ColonPos < 2 then Exit;
-
-  FirstHextet := Copy(Address, 1, ColonPos - 1);
-
-  // Try to parse as hex
-  try
-    HexValue := StrToInt('$' + FirstHextet);
-    // Check if it's in Yggdrasil range (0x0200 to 0x03FF)
-    Result := (HexValue >= $0200) and (HexValue <= $03FF);
-  except
-    Result := False;
-  end;
+  Result := BarevHost(Address) <> '';
 end;
 
 function ParseJID(const JID: string; out Nick, Address: string): Boolean;

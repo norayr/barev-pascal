@@ -11,7 +11,8 @@ interface
 
 uses
   Classes, SysUtils, Sockets, DateUtils,
-  BarevTypes, BarevConfig, BarevAvatar, BarevChatStates, BarevXML, BarevNet, BarevFT;
+  BarevTypes, BarevConfig, BarevAvatar, BarevChatStates, BarevXML, BarevNet, BarevFT,
+  BarevStream, BarevTLS;
 
 type
   TypingNotificationProc =  procedure(Buddy: TBarevBuddy; IsTyping: Boolean) of object;
@@ -21,6 +22,8 @@ type
     FNick: string;
     FMyJID: string;
     FMyIPv6: string;
+    FSeed: TBarevKey;
+    FRequirePins: Boolean;
     FPort: Word;
     FFileTransfer: TBarevFTManager;
     FSocketManager: TBarevSocketManager;
@@ -30,10 +33,13 @@ type
     FAvatarManager: TBarevAvatarManager;
     FConfig: TBarevConfig;
     FTypingNotificationsEnabled: Boolean;
+    FMyStatus: TBuddyStatus;
+    FMyStatusMessage: string;
     FOnTypingNotification: procedure(Buddy: TBarevBuddy; IsTyping: Boolean) of object;
 
     { Event handlers }
     FOnBuddyStatus: TBuddyStatusEvent;
+    FOnImageReceived, FOnAvatar: TMessageReceivedEvent;
     FOnMessageReceived: TMessageReceivedEvent;
     FOnConnectionState: TConnectionStateEvent;
     FOnLog: TLogEvent;
@@ -50,18 +56,18 @@ type
     function SendToBuddy(Buddy: TBarevBuddy; const Stanza: string): Boolean;
     procedure HandleIncomingConnection;
     procedure HandleBuddyConnection(Buddy: TBarevBuddy);
-    procedure ProcessReceivedData(Buddy: TBarevBuddy; const Data: string);
-    procedure HandleStreamStart(Buddy: TBarevBuddy; const XML: string);
-    procedure HandlePresence(Buddy: TBarevBuddy; const XML: string);
-    procedure HandleMessage(Buddy: TBarevBuddy; const XML: string);
-    procedure HandlePing(Buddy: TBarevBuddy; const XML: string);
+    procedure Disconnect(Buddy: TBarevBuddy);
+    procedure HandlePresence(Buddy: TBarevBuddy; const Packet: TBarevPacket);
+    procedure HandleMessage(Buddy: TBarevBuddy; const Packet: TBarevPacket);
     procedure HandlePong(Buddy: TBarevBuddy; const XML: string);
-    procedure HandleIQ(Buddy: TBarevBuddy; const XML: string);
+    procedure HandleIQ(Buddy: TBarevBuddy; const Packet: TBarevPacket);
     procedure TriggerBuddyStatus(Buddy: TBarevBuddy; OldStatus, NewStatus: TBuddyStatus);
     procedure TriggerMessageReceived(Buddy: TBarevBuddy; const MessageText: string);
     procedure TriggerConnectionState(Buddy: TBarevBuddy; State: TConnectionState);
   public
     constructor Create(const ANick, AMyIPv6: string; APort: Word = BAREV_DEFAULT_PORT);
+    constructor CreatePinned(const ANick, AMyIPv6: string; const Seed: TBarevKey;
+      APort: Word = BAREV_DEFAULT_PORT);
     destructor Destroy; override;
 
     { Client control }
@@ -100,6 +106,7 @@ type
     function ConnectToBuddy(const BuddyJID: string): Boolean;
     function SendMessage(const BuddyJID, MessageText: string): Boolean;
     function SendPresence(Status: TBuddyStatus = bsAvailable; const StatusMessage: string = ''): Boolean;
+    function ResendPresence: Boolean;
     function SendPresenceToBuddy(const BuddyJID: string; Status: TBuddyStatus = bsAvailable; const StatusMessage: string = ''): Boolean;
 
     { Properties }
@@ -111,43 +118,25 @@ type
     property ContactsFile: string read FContactsFile write FContactsFile;
     property AvatarManager: TBarevAvatarManager read FAvatarManager;
     property TypingNotificationsEnabled: Boolean read FTypingNotificationsEnabled write FTypingNotificationsEnabled;
+    property MyStatus: TBuddyStatus read FMyStatus;
+    property MyStatusMessage: string read FMyStatusMessage;
 
     { Event handlers }
     property OnBuddyStatus: TBuddyStatusEvent read FOnBuddyStatus write FOnBuddyStatus;
+    property OnImageReceived: TMessageReceivedEvent read FOnImageReceived write FOnImageReceived;
+    property OnAvatar: TMessageReceivedEvent read FOnAvatar write FOnAvatar;
     property OnMessageReceived: TMessageReceivedEvent read FOnMessageReceived write FOnMessageReceived;
     property OnConnectionState: TConnectionStateEvent read FOnConnectionState write FOnConnectionState;
     property OnLog: TLogEvent read FOnLog write FOnLog;
     property FileTransfer: TBarevFTManager read FFileTransfer;
+    procedure EnableDirectReceive(Buddy: TBarevBuddy);
     property OnTypingNotification: TypingNotificationProc read FOnTypingNotification write FOnTypingNotification;
   end;
 
 implementation
 
 uses
-  StrUtils;
-
-{ Helper function to normalize JID for comparison }
-{ Uses NormalizeIPv6 from BarevTypes unit }
-function NormalizeJID(const JID: string): string;
-var
-  AtPos: Integer;
-  Nick, IPv6: string;
-begin
-  AtPos := Pos('@', JID);
-  if AtPos = 0 then
-  begin
-    Result := LowerCase(JID);
-    Exit;
-  end;
-
-  Nick := Copy(JID, 1, AtPos - 1);
-  IPv6 := Copy(JID, AtPos + 1, Length(JID) - AtPos);
-
-  // Normalize the IPv6 part using barevtypes.NormalizeIPv6
-  IPv6 := NormalizeIPv6(IPv6);
-
-  Result := LowerCase(Nick) + '@' + IPv6;
-end;
+  StrUtils, BarevAddress, BarevPictures, Base64;
 
 { TBarevClient }
 
@@ -159,9 +148,11 @@ begin
   FConfig := nil; // Will be created when LoadConfig is called
   FOnTypingNotification := nil;
   FTypingNotificationsEnabled := True;
+  FMyStatus := bsAvailable;
+  FMyStatusMessage := '';
 
   FNick := ANick;
-  FMyIPv6 := AMyIPv6;
+  FMyIPv6 := BarevHost(AMyIPv6);
   FPort := APort;
   FMyJID := FNick + '@' + FMyIPv6;
 
@@ -183,15 +174,28 @@ begin
   Randomize;
 end;
 
+constructor TBarevClient.CreatePinned(const ANick, AMyIPv6: string; const Seed: TBarevKey;
+  APort: Word);
+begin
+  Create(ANick, AMyIPv6, APort);
+  FSeed := Seed;
+  FRequirePins := True;
+end;
+
 destructor TBarevClient.Destroy;
 var
   i: Integer;
 begin
+  FOnBuddyStatus := nil;
+  FOnConnectionState := nil;
+  FOnLog := nil;
   Stop;
+  ClearSeed(FSeed);
 
   // Free all buddies
-  for i := 0 to FBuddies.Count - 1 do
-    TBarevBuddy(FBuddies[i]).Free;
+  if Assigned(FBuddies) then
+    for i := 0 to FBuddies.Count - 1 do
+      TBarevBuddy(FBuddies[i]).Free;
   FBuddies.Free;
 
   FreeAndNil(FFileTransfer);
@@ -208,7 +212,6 @@ function TBarevClient.LoadConfig(const ConfigFile: string): Boolean;
 var
   i: Integer;
   Contact: TConfigContact;
-  Buddy: TBarevBuddy;
 begin
   Result := False;
 
@@ -224,7 +227,7 @@ begin
   if FConfig.HasUserInfo then
   begin
     FNick := FConfig.UserNick;
-    FMyIPv6 := FConfig.UserIPv6;
+    FMyIPv6 := BarevHost(FConfig.UserIPv6);
     FPort := FConfig.UserPort;
     FMyJID := FNick + '@' + FMyIPv6;
   end;
@@ -237,10 +240,7 @@ begin
   for i := 0 to FConfig.GetContactCount - 1 do
   begin
     Contact := FConfig.GetContact(i);
-    Buddy := AddBuddy(Contact.Nick, Contact.IPv6, Contact.Port);
-
-    // If we have a cached avatar path, we could load it here
-    // (not implemented yet - would need to parse the avatar file)
+    AddBuddy(Contact.Nick, Contact.IPv6, Contact.Port);
   end;
 
   Result := True;
@@ -320,7 +320,7 @@ end;
 function TBarevClient.RequestBuddyAvatar(const BuddyJID: string): Boolean;
 var
   Buddy: TBarevBuddy;
-  IQ, VCardReq: string;
+  IQ: string;
   IQ_ID: string;
 begin
   Result := False;
@@ -338,14 +338,17 @@ begin
 
   IQ_ID := GenerateID('vcard');
 
-  IQ := '<iq type=''get'' to=''' + XMLEscape(BuddyJID) + ''' id=''' + IQ_ID + '''>' +
+  IQ := '<iq type=''get'' to=''' + XMLEscape(Buddy.JID) + ''' id=''' + IQ_ID + '''>' +
         '<vCard xmlns=''vcard-temp''/>' +
         '</iq>';
 
   Result := SendToBuddy(Buddy, IQ);
 
   if Result then
-    Log('INFO', 'Requested avatar from ' + BuddyJID);
+  begin
+    Buddy.Connection.AvatarID := IQ_ID;
+    Buddy.Connection.AvatarDeadline := GetTickCount64 + 15000;
+  end;
 end;
 
 // typing
@@ -363,7 +366,7 @@ begin
   if not Assigned(Buddy) then
     Exit;
 
-  Stanza := TBarevChatStates.GenerateChatState(csComposing, BuddyJID);
+  Stanza := TBarevChatStates.GenerateChatState(csComposing, Buddy.JID);
   Result := SendToBuddy(Buddy, Stanza);
 end;
 
@@ -383,7 +386,7 @@ begin
 
   // Bonjour compatibility: send 'active' instead of 'paused'
   // Pidgins Bonjour implementation only recognizes composing and active
-  Stanza := TBarevChatStates.GenerateChatState(csActive, BuddyJID);
+  Stanza := TBarevChatStates.GenerateChatState(csActive, Buddy.JID);
   Result := SendToBuddy(Buddy, Stanza);
 end;
 
@@ -403,7 +406,7 @@ begin
     P := Pos('?>', Result);
     if P > 0 then
     begin
-      Delete(Result, 1, P + 2); { remove through '?>' }
+      Delete(Result, 1, P + 1); { remove through '?>' }
 
       { trim leading whitespace/newlines after the declaration }
       while (Length(Result) > 0) and (Result[1] in [#9, #10, #13, ' ']) do
@@ -426,93 +429,48 @@ function TBarevClient.SendToBuddy(Buddy: TBarevBuddy; const Stanza: string): Boo
 begin
   Result := False;
   if (Buddy = nil) or (Buddy.Connection = nil) then Exit;
-  Result := FSocketManager.SendData(Buddy.Connection.Socket, Stanza) > 0;
+  Result := Buddy.Connection.Stream.Queue(Stanza);
 end;
 
-procedure TBarevClient.HandleIQ(Buddy: TBarevBuddy; const XML: string);
+procedure TBarevClient.HandleIQ(Buddy: TBarevBuddy; const Packet: TBarevPacket);
 var
-  Clean: string;
-  IQType, IQ_ID: string;
-  VCardXML: string;
-  AvatarData, MimeType, AvatarHash: string;
-  SavePath: string;
+  Data, Mime: string;
+  Conn: TBarevConnection;
 begin
-  Clean := StripLeadingXMLDecl(XML);
-
-  Log('DEBUG', 'HandleIQ from ' + Buddy.Nick + ': ' + Clean);
-
-  // Check for vCard requests FIRST (before file transfer)
-  if (Pos('<vCard xmlns=''vcard-temp''', Clean) > 0) or
-     (Pos('<vCard xmlns="vcard-temp"', Clean) > 0) then
+  if Packet.Handled then Exit;
+  Conn := Buddy.Connection;
+  if (Packet.ID <> '') and (Packet.ID = Conn.AvatarID) and
+    ((Packet.Kind = 'result') or (Packet.Kind = 'error')) then
   begin
-    Log('DEBUG', 'Detected vCard request');
-    IQType := ExtractIQAttribute(Clean, 'type');
-    IQ_ID := ExtractIQAttribute(Clean, 'id');
-
-    Log('DEBUG', 'vCard IQType=' + IQType + ' ID=' + IQ_ID);
-
-    if IQType = 'get' then
-    begin
-      // Send our vCard
-      VCardXML := '<iq type=''result'' to=''' + XMLEscape(Buddy.JID) + ''' id=''' + IQ_ID + '''>' +
-                  FAvatarManager.GenerateMyVCard +
-                  '</iq>';
-      SendToBuddy(Buddy, VCardXML);
-      Log('INFO', 'Sent vCard to ' + Buddy.Nick);
-    end
-    else if IQType = 'result' then
-    begin
-      Log('DEBUG', 'Processing vCard result');
-      // Parse received vCard
-      if FAvatarManager.ParseVCardAvatar(Clean, AvatarData, MimeType, AvatarHash) then
-      begin
-        Log('DEBUG', 'ParseVCardAvatar succeeded: hash=' + AvatarHash);
-        // Save avatar
-        Buddy.AvatarData := AvatarData;
-        Buddy.AvatarMimeType := MimeType;
-        Buddy.AvatarHash := AvatarHash;
-
-        SavePath := FAvatarManager.SaveBuddyAvatar(Buddy.Nick, Buddy.IPv6Address,
-                                                     AvatarData, MimeType);
-        if SavePath <> '' then
-        begin
-          Buddy.AvatarPath := SavePath;
-          Log('INFO', 'Saved avatar for ' + Buddy.Nick + ' to ' + SavePath)
-        end
-       else
-        begin
-          Log('WARN', 'Failed to save avatar for ' + Buddy.Nick);
-        end
-      end
-      else
-      begin
-        Log('WARN', 'ParseVCardAvatar failed for ' + Buddy.Nick);
-      end;
-    end
-    else
-    begin
-      Log('WARN', 'vCard with unhandled type: ' + IQType);
-    end;
+    Conn.AvatarID := '';
+    if (Packet.Kind <> 'result') or not Packet.HasVCard or
+      (GetTickCount64 > Conn.AvatarDeadline) then Exit;
+    Data := DecodeBytes(Packet.Avatar, MaxAvatarBytes);
+    Mime := PictureType(Data,2048);
+    if (Mime = '') or (Mime <> Packet.AvatarMime) or
+      ((Conn.ExpectedPhoto <> '') and (PictureHash(Data) <> Conn.ExpectedPhoto)) then Exit;
+    Buddy.AvatarData := EncodeStringBase64(Data);
+    Buddy.AvatarMimeType := Mime;
+    Buddy.AvatarHash := PictureHash(Data);
+    if Assigned(FOnAvatar) then FOnAvatar(Buddy, Data)
+    else Buddy.AvatarPath := FAvatarManager.SaveBuddyAvatar(Buddy.Nick,
+      Buddy.IPv6Address, Buddy.AvatarData, Mime);
     Exit;
   end;
-
-  // Check for ping/pong (standard XMPP IQ)
-  if Pos('<ping xmlns=''urn:xmpp:ping''', Clean) > 0 then
+  if Packet.HasVCard then
   begin
-    // This is a ping, handle it
-    IQ_ID := ExtractIQAttribute(Clean, 'id');
-    VCardXML := '<iq type=''result'' to=''' + XMLEscape(Buddy.JID) + ''' id=''' + IQ_ID + '''/>';
-    SendToBuddy(Buddy, VCardXML);
-    Log('DEBUG', 'Responded to ping from ' + Buddy.Nick);
+    if (Packet.Kind = 'get') and (Packet.ID <> '') and (Length(Packet.ID) <= 128) then
+      SendToBuddy(Buddy, '<iq type="result" id="' + XMLEscape(Packet.ID) + '">' +
+        FAvatarManager.GenerateMyVCard + '</iq>');
     Exit;
   end;
+  if (Conn.Stream.Direct = nil) and Assigned(FFileTransfer) then
+    FFileTransfer.HandleIQ(Buddy, Packet.XML);
+end;
 
-  // Now check file transfer
-  if Assigned(FFileTransfer) then
-  begin
-    FFileTransfer.HandleIQ(Buddy, Clean);
-    // Don't exit - FT handler will log if unhandled
-  end;
+procedure TBarevClient.EnableDirectReceive(Buddy: TBarevBuddy);
+begin
+  Buddy.Connection.Stream.EnableDirect(@FSocketManager.ConnectTo);
 end;
 
 function TBarevClient.GetMyJID_Internal: string;
@@ -535,7 +493,7 @@ begin
   { Prevent sending XML declarations inside an established stream }
   OutData := StripXMLDeclForStanza(Data);
 
-  FSocketManager.SendData(Buddy.Connection.Socket, OutData);
+  SendToBuddy(Buddy, OutData);
 end;
 
 
@@ -553,6 +511,7 @@ begin
     Exit(True);
   end;
 
+  if BarevJID(FMyJID) = '' then Exit(False);
   Log('INFO', 'Starting Barev client as ' + FMyJID);
 
   if not FSocketManager.StartListening then
@@ -567,15 +526,13 @@ begin
 end;
 
 procedure TBarevClient.Stop;
+var
+  I: Integer;
 begin
-  if not FRunning then Exit;
-
-  Log('INFO', 'Stopping Barev client');
-
-  FSocketManager.StopListening;
+  if FRunning then FSocketManager.StopListening;
   FRunning := False;
-
-  Log('INFO', 'Barev client stopped');
+  if Assigned(FBuddies) then
+    for I := 0 to FBuddies.Count - 1 do Disconnect(TBarevBuddy(FBuddies[I]));
 end;
 
 procedure TBarevClient.Process;
@@ -623,15 +580,12 @@ begin
 
   Log('INFO', 'Incoming connection from ' + ClientAddr + ':' + IntToStr(ClientPort));
 
-  // SECURITY: Find buddy by BOTH IP and Port
-  // Buddy := FindBuddyByIPAndPort(ClientAddr, ClientPort);
-  // Silly me! Above does not make sense because source port is randomly chosen by the OS.
   Buddy := FindBuddyByIP(ClientAddr);
 
   Log('INFO', 'Incoming connection from ' + ClientAddr + ':' + IntToStr(ClientPort) +
            ' buddy=' + BoolToStr(Assigned(Buddy), True));
 
-  if not Assigned(Buddy) then
+  if not Assigned(Buddy) or (Buddy.Pinned <> FRequirePins) then
   begin
     Log('WARN', 'Security: Connection from unknown IP:Port ' + ClientAddr + ':' +
                 IntToStr(ClientPort) + ', closing');
@@ -639,341 +593,143 @@ begin
     Exit;
   end;
 
-  // If buddy already has a connection, close the old one
+  { In a simultaneous dial the lower JID keeps its outgoing connection. }
   if Assigned(Buddy.Connection) then
   begin
-    Log('INFO', 'Replacing existing connection for ' + Buddy.JID);
     Conn := Buddy.Connection;
-    Buddy.Connection := nil;
-    Conn.Free;
+    if Conn.Stream.Ready or not Conn.WeInitiated or
+       (LowerCase(FMyJID) < LowerCase(Buddy.JID)) or
+       ((LowerCase(FMyJID) = LowerCase(Buddy.JID)) and (FMyJID < Buddy.JID)) then
+    begin
+      CloseSocket(NewSocket);
+      Exit;
+    end;
+    Disconnect(Buddy);
   end;
 
-  // Create new connection
-  Conn := TBarevConnection.Create(Buddy, NewSocket, False);
+  Conn := TBarevConnection.Create(Buddy, NewSocket, False, FMyJID, FSeed);
   Buddy.Connection := Conn;
-  Buddy.Status := bsAvailable;
   Buddy.LastActivity := Now;
   Buddy.PingFailures := 0;
 
   TriggerConnectionState(Buddy, csConnecting);
 end;
 
+procedure TBarevClient.Disconnect(Buddy: TBarevBuddy);
+var
+  Conn: TBarevConnection;
+  OldStatus: TBuddyStatus;
+begin
+  Conn := Buddy.Connection;
+  if Conn = nil then Exit;
+  Buddy.Connection := nil;
+  Conn.Free;
+  OldStatus := Buddy.Status;
+  Buddy.Status := bsOffline;
+  Buddy.LastActivity := Now;
+  TriggerBuddyStatus(Buddy, OldStatus, bsOffline);
+  TriggerConnectionState(Buddy, csDisconnected);
+end;
+
 procedure TBarevClient.HandleBuddyConnection(Buddy: TBarevBuddy);
 var
-  Data: string;
-  BytesRead: Integer;
   Conn: TBarevConnection;
+  Packet: TBarevPacket;
+  Event: TStreamEvent;
+  Picture: string;
+  I: Integer;
 begin
-  if not Assigned(Buddy.Connection) then Exit;
-
   Conn := Buddy.Connection;
-
-  // Check if socket is readable
-  if not FSocketManager.IsSocketReadable(Conn.Socket, 0) then
+  for I := 1 to 16 do
   begin
-    // Check for ping timeout
-    if (Conn.LastPingTime > 0) and
-       (SecondsBetween(Now, Conn.LastPingTime) > PING_TIMEOUT) then
+    Event := Conn.Stream.Poll(Packet);
+    if Event = seClosed then
     begin
-      Buddy.PingFailures := Buddy.PingFailures + 1;
-      Conn.LastPingTime := 0;
-
-      if Buddy.PingFailures >= MAX_PING_FAILURES then
-      begin
-        Log('WARN', 'Buddy ' + Buddy.JID + ' failed ping checks, disconnecting');
-        Conn := Buddy.Connection;
-        Buddy.Connection := nil;
-        Conn.Free;
-        TriggerBuddyStatus(Buddy, Buddy.Status, bsOffline);
-        Buddy.Status := bsOffline;
-      end;
-    end
-    // No ping outstanding: send one if the connection has been idle.
-    else if (Conn.LastPingTime = 0) and Conn.StreamStartReceived and
-            (SecondsBetween(Now, Buddy.LastActivity) > PING_INTERVAL) then
-      SendPingToBuddy(Buddy);
-    Exit;
-  end;
-
-  // Read data
-  BytesRead := FSocketManager.ReceiveData(Conn.Socket, Data);
-
-  if BytesRead < 0 then
-  begin
-    // Socket error
-    Log('ERROR', 'Socket error for ' + Buddy.JID);
-    Conn := Buddy.Connection;
-    Buddy.Connection := nil;
-    Conn.Free;
-    TriggerBuddyStatus(Buddy, Buddy.Status, bsOffline);
-    Buddy.Status := bsOffline;
-    Exit;
-  end
-  else if BytesRead = 0 then
-  begin
-    // Connection closed
-    Log('INFO', 'Connection closed by ' + Buddy.JID);
-    Conn := Buddy.Connection;
-    Buddy.Connection := nil;
-    Conn.Free;
-    TriggerBuddyStatus(Buddy, Buddy.Status, bsOffline);
-    Buddy.Status := bsOffline;
-    Exit;
-  end;
-
-  // Process received data
-  Buddy.LastActivity := Now;
-  Buddy.PingFailures := 0; // Reset on any activity
-  Conn.LastPingTime := 0;  // Any traffic proves the peer is alive
-  ProcessReceivedData(Buddy, Data);
-end;
-
-procedure TBarevClient.ProcessReceivedData(Buddy: TBarevBuddy; const Data: string);
-var
-  Conn: TBarevConnection;
-  CompleteXML: string;
-  StreamStart: string;
-  TempBuffer: string;
-begin
-  if not Assigned(Buddy.Connection) then Exit;
-
-  Conn := Buddy.Connection;
-
-  // Add to receive buffer
-  Conn.RecvBuffer := Conn.RecvBuffer + Data;
-
-  // Process complete XML stanzas
-  TempBuffer := Conn.RecvBuffer;
-  while Pos('<', TempBuffer) > 0 do
-  begin
-    // Check for stream start
-    if not Conn.StreamStartReceived then
-    begin
-      if IsStreamStart(TempBuffer) then
-      begin
-        HandleStreamStart(Buddy, TempBuffer);
-        // Remove processed part (stream header is not a complete element)
-        if Pos('>', TempBuffer) > 0 then
-          Delete(TempBuffer, 1, Pos('>', TempBuffer));
-        Conn.RecvBuffer := TempBuffer;
-        Continue;
-      end;
-    end;
-
-    // Check for stream end
-    if IsStreamEnd(TempBuffer) then
-    begin
-      Log('INFO', 'Stream end received from ' + Buddy.JID);
-      Conn := Buddy.Connection;
-      Buddy.Connection := nil;
-      Conn.Free;
-      TriggerBuddyStatus(Buddy, Buddy.Status, bsOffline);
-      Buddy.Status := bsOffline;
+      Log('WARN', Buddy.JID + ': ' + Conn.Stream.LastError);
+      Disconnect(Buddy);
       Exit;
     end;
-
-    // Try to extract complete stanza
-    if Pos('<presence', TempBuffer) > 0 then
-    begin
-      if (Pos('/>', TempBuffer) > 0) or (Pos('</presence>', TempBuffer) > 0) then
-      begin
-        if Pos('/>', TempBuffer) > 0 then
-          CompleteXML := Copy(TempBuffer, 1, Pos('/>', TempBuffer) + 1)
-        else
-          CompleteXML := Copy(TempBuffer, 1, Pos('</presence>', TempBuffer) + 10);
-
-        //HandlePresence(Buddy, CompleteXML);
-        //HandleMessage(Buddy, StripLeadingXMLDecl(CompleteXML));
-        HandlePresence(Buddy, StripLeadingXMLDecl(CompleteXML));
-
-
-        Delete(TempBuffer, 1, Length(CompleteXML));
-        Conn.RecvBuffer := TempBuffer;
-        Continue;
-      end;
+    if Event = seWait then Break;
+    Buddy.LastActivity := Now;
+    Buddy.PingFailures := 0;
+    Conn.LastPingTime := 0;
+    case Event of
+      seReady:
+        begin
+          if Conn.Stream.Authenticated then Conn.State := csAuthenticated
+          else Conn.State := csOnline;
+          SendPresenceToBuddy(Buddy.JID, FMyStatus, FMyStatusMessage);
+          TriggerConnectionState(Buddy, Conn.State);
+        end;
+      sePresence: HandlePresence(Buddy, Packet);
+      seMessage: HandleMessage(Buddy, Packet);
+      seIQ:
+        if Packet.PingID <> '' then SendToBuddy(Buddy, BuildPong(Buddy.JID, Packet.PingID))
+        else if (Conn.LastPingID <> '') and (Packet.ID = Conn.LastPingID) and (Packet.Kind = 'result') then HandlePong(Buddy, Packet.XML)
+        else HandleIQ(Buddy, Packet);
     end;
-
-    if Pos('<message', TempBuffer) > 0 then
-    begin
-      if Pos('</message>', TempBuffer) > 0 then
-      begin
-        CompleteXML := Copy(TempBuffer, 1, Pos('</message>', TempBuffer) + 9);
-        HandleMessage(Buddy, CompleteXML);
-        Delete(TempBuffer, 1, Length(CompleteXML));
-        Conn.RecvBuffer := TempBuffer;
-        Continue;
-      end;
-    end;
-
-    if Pos('<iq', TempBuffer) > 0 then
-    begin
-      if (Pos('/>', TempBuffer) > 0) or (Pos('</iq>', TempBuffer) > 0) then
-      begin
-        if Pos('/>', TempBuffer) > 0 then
-          CompleteXML := Copy(TempBuffer, 1, Pos('/>', TempBuffer) + 1)
-        else
-          CompleteXML := Copy(TempBuffer, 1, Pos('</iq>', TempBuffer) + 4);
-
-        //if IsPing(CompleteXML) then
-        //  HandlePing(Buddy, CompleteXML)
-        //else if IsPong(CompleteXML, Conn.LastPingID) then
-        //  HandlePong(Buddy, CompleteXML);
-        if IsPing(CompleteXML) then
-          HandlePing(Buddy, CompleteXML)
-        else if IsPong(CompleteXML, Conn.LastPingID) then
-          HandlePong(Buddy, CompleteXML)
-        //else if Assigned(FFileTransfer) then
-        //  FFileTransfer.HandleIQ(Buddy, CompleteXML);
-        //else if Pos('<iq', StripLeadingXMLDecl(CompleteXML)) = 1 then
-        else
-          HandleIQ(Buddy, CompleteXML);
-
-
-        Delete(TempBuffer, 1, Length(CompleteXML));
-        Conn.RecvBuffer := TempBuffer;
-        Continue;
-      end;
-    end;
-
-    // If we cannot process anything, wait for more data
-    Break;
+    if Assigned(FOnImageReceived) then
+      for Picture in Packet.Pictures do FOnImageReceived(Buddy, Picture);
+    if Buddy.Connection <> Conn then Exit;
   end;
-
-  // Write back any remaining buffer
-  Conn.RecvBuffer := TempBuffer;
+  if not Conn.Stream.Ready then Exit;
+  if (Conn.LastPingTime > 0) and (SecondsBetween(Now, Conn.LastPingTime) > PING_TIMEOUT) then
+  begin
+    Buddy.PingFailures := Buddy.PingFailures + 1;
+    Conn.LastPingTime := 0;
+    if Buddy.PingFailures >= MAX_PING_FAILURES then Disconnect(Buddy);
+  end else if (Conn.LastPingTime = 0) and (SecondsBetween(Now, Buddy.LastActivity) > PING_INTERVAL) then
+    SendPingToBuddy(Buddy);
 end;
 
-procedure TBarevClient.HandleStreamStart(Buddy: TBarevBuddy; const XML: string);
+procedure TBarevClient.HandlePresence(Buddy: TBarevBuddy; const Packet: TBarevPacket);
 var
-  Conn: TBarevConnection;
-  FromJID: string;
-  Response: string;
-begin
-  if not Assigned(Buddy.Connection) then Exit;
-
-  Conn := Buddy.Connection;
-
-  FromJID := ExtractAttribute(XML, 'from');
-  Log('INFO', 'Stream start received from ' + FromJID);
-
-  // SECURITY: Validate that the JID in the stream header matches expected buddy
-  // Normalize both JIDs to handle IPv6 case differences and leading zeros
-  if NormalizeJID(FromJID) <> NormalizeJID(Buddy.JID) then
-  begin
-    Log('ERROR', 'Security: JID mismatch! Expected ' + Buddy.JID + ' but got ' + FromJID);
-    Log('ERROR', 'Security: Rejecting connection from ' + FromJID);
-    Conn := Buddy.Connection;
-    Buddy.Connection := nil;
-    Conn.Free;
-    Exit;
-  end;
-
-  Conn.StreamStartReceived := True;
-
-  // If we haven not sent our stream start yet, send it now
-  if not Conn.StreamStartSent then
-  begin
-    Response := BuildStreamHeader(FMyJID, Buddy.JID);
-    FSocketManager.SendData(Conn.Socket, Response);
-    Conn.StreamStartSent := True;
-    Log('INFO', 'Sent stream header to ' + Buddy.JID);
-  end;
-
-  // Stream is now established
-  Conn.State := csAuthenticated;
-  TriggerConnectionState(Buddy, csAuthenticated);
-
-  // Send presence
-  SendPresenceToBuddy(Buddy.JID, bsAvailable, '');
-end;
-
-procedure TBarevClient.HandlePresence(Buddy: TBarevBuddy; const XML: string);
-var
-  PresenceType: string;
-  ShowElement: string;
-  StatusElement: string;
   OldStatus: TBuddyStatus;
-  PhotoHash: string;
-  PhotoStart, PhotoEnd: Integer;
+  Conn: TBarevConnection;
+  C: Char;
 begin
   OldStatus := Buddy.Status;
-
-  PresenceType := ExtractAttribute(XML, 'type');
-
-  if PresenceType = 'unavailable' then
+  Conn := Buddy.Connection;
+  if Packet.Kind = 'unavailable' then
   begin
-    Log('INFO', Buddy.JID + ' is now offline');
-    TriggerBuddyStatus(Buddy, OldStatus, bsOffline);
     Buddy.Status := bsOffline;
+    Buddy.StatusMessage := '';
+    Conn.TypingUntil := 0;
+    TriggerBuddyStatus(Buddy, OldStatus, bsOffline);
     Exit;
   end;
-
-  // Extract show element
-  ShowElement := ExtractElementContent(XML, 'show');
-  StatusElement := ExtractElementContent(XML, 'status');
-
-  if ShowElement <> '' then
-    Buddy.Status := StringToStatus(ShowElement)
-  else
-    Buddy.Status := bsAvailable;
-
-  Buddy.StatusMessage := StatusElement;
-
-  Log('INFO', Buddy.JID + ' is now ' + StatusToString(Buddy.Status));
+  if (Packet.Kind <> '') and (Packet.Kind <> 'available') then Exit;
+  Buddy.Status := StringToStatus(Packet.Show);
+  Buddy.StatusMessage := Packet.Status;
   TriggerBuddyStatus(Buddy, OldStatus, Buddy.Status);
-
-  if Pos('<x xmlns="' + VCARD_UPDATE_NAMESPACE + '"', XML) > 0 then
+  if not Packet.HasPhoto then Exit;
+  if Packet.Photo <> '' then
   begin
-    PhotoStart := Pos('<photo>', XML);
-    PhotoEnd := Pos('</photo>', XML);
-
-    if (PhotoStart > 0) and (PhotoEnd > 0) then
-    begin
-      PhotoHash := Copy(XML, PhotoStart + 7, PhotoEnd - PhotoStart - 7);
-
-      // If hash changed and is not empty, request the avatar
-      if (PhotoHash <> '') and (PhotoHash <> Buddy.AvatarHash) then
-      begin
-        Log('INFO', 'Avatar update detected for ' + Buddy.Nick + ', requesting...');
-        RequestBuddyAvatar(Buddy.JID);
-      end;
-    end;
+    if Length(Packet.Photo) <> 40 then Exit;
+    for C in Packet.Photo do if not (C in ['0'..'9','a'..'f']) then Exit;
   end;
+  if Conn.ExpectedPhoto <> Packet.Photo then Conn.AvatarID := '';
+  Conn.ExpectedPhoto := Packet.Photo;
+  if Packet.Photo = Buddy.AvatarHash then Exit;
+  if Packet.Photo = '' then
+  begin
+    Buddy.AvatarHash := '';
+    Buddy.AvatarData := '';
+    Buddy.AvatarMimeType := '';
+    Buddy.AvatarPath := '';
+    if Assigned(FOnAvatar) then FOnAvatar(Buddy,'');
+  end else if (Conn.AvatarID = '') or (GetTickCount64 >= Conn.AvatarDeadline) then
+    RequestBuddyAvatar(Buddy.JID);
 end;
 
-procedure TBarevClient.HandleMessage(Buddy: TBarevBuddy; const XML: string);
-var
-  Body: string;
-  ChatState: TChatState;
-  IsTyping: Boolean;
+procedure TBarevClient.HandleMessage(Buddy: TBarevBuddy; const Packet: TBarevPacket);
 begin
-  Body := ExtractElementContent(XML, 'body');
-
-  if Body <> '' then
-  begin
-    Log('INFO', 'Message from ' + Buddy.JID + ': ' + Body);
-    TriggerMessageReceived(Buddy, Body);
-  end;
-
-  // Process chat state notifications if enabled
-  if FTypingNotificationsEnabled then
-  begin
-    ChatState := TBarevChatStates.ParseChatState(XML);
-
-    if ChatState = csComposing then
-    begin
-      IsTyping := True;
-      if Assigned(FOnTypingNotification) then
-        FOnTypingNotification(Buddy, IsTyping);
-    end
-    else if ChatState = csPaused then
-    begin
-      IsTyping := False;
-      if Assigned(FOnTypingNotification) then
-        FOnTypingNotification(Buddy, IsTyping);
-    end;
-  end;
-
+  if Packet.Kind = 'error' then Exit;
+  if Packet.Body <> '' then TriggerMessageReceived(Buddy, Packet.Body);
+  if FTypingNotificationsEnabled and Assigned(FOnTypingNotification) and
+    ((Packet.ChatState <> '') or (Packet.Body <> '') or Packet.Handled) then
+    FOnTypingNotification(Buddy, (Packet.ChatState = 'composing') and
+      (Packet.Body = '') and not Packet.Handled);
 end;
 
 procedure TBarevClient.SendPingToBuddy(Buddy: TBarevBuddy);
@@ -986,27 +742,12 @@ begin
   PingID := GenerateID('ping');
   PingXML := BuildPing(FMyJID, Buddy.JID, PingID);
 
-  if FSocketManager.SendData(Buddy.Connection.Socket, PingXML) > 0 then
+  if SendToBuddy(Buddy, PingXML) then
   begin
     Buddy.Connection.LastPingID := PingID;
     Buddy.Connection.LastPingTime := Now;
     Log('DEBUG', 'Sent ping to ' + Buddy.JID + ' ID: ' + PingID);
   end;
-end;
-
-procedure TBarevClient.HandlePing(Buddy: TBarevBuddy; const XML: string);
-var
-  PingID: string;
-  Pong: string;
-begin
-  PingID := ExtractAttribute(XML, 'id');
-  Log('DEBUG', 'Ping received from ' + Buddy.JID + ', ID: ' + PingID);
-
-  // Send pong
-  Pong := BuildPong(Buddy.JID, PingID);
-  FSocketManager.SendData(Buddy.Connection.Socket, Pong);
-
-  Log('DEBUG', 'Sent pong to ' + Buddy.JID);
 end;
 
 procedure TBarevClient.HandlePong(Buddy: TBarevBuddy; const XML: string);
@@ -1022,10 +763,11 @@ var
   NormalizedSearchJID: string;
 begin
   Result := nil;
-  NormalizedSearchJID := NormalizeJID(JID);
+  NormalizedSearchJID := BarevJID(JID);
+  if NormalizedSearchJID = '' then Exit;
   for i := 0 to FBuddies.Count - 1 do
   begin
-    if NormalizeJID(TBarevBuddy(FBuddies[i]).JID) = NormalizedSearchJID then
+    if TBarevBuddy(FBuddies[i]).JID = NormalizedSearchJID then
     begin
       Result := TBarevBuddy(FBuddies[i]);
       Break;
@@ -1058,11 +800,7 @@ begin
   Result := nil;
   for i := 0 to FBuddies.Count - 1 do
   begin
-    WriteLn('WARN', 'FBuddies[' + IntToStr(i) + '].IPv6Address is ' + TBarevBuddy(FBuddies[i]).IPv6Address);
-    //WriteLn('WARN' + 'IP is ' + WordToStr(IP));
-    //if TBarevBuddy(FBuddies[i]).IPv6Address = IP then
-    //if SameText(TBarevBuddy(FBuddies[i]).IPv6Address, IP) then
-    if NormalizeIPv6(TBarevBuddy(FBuddies[i]).IPv6Address) = NormalizeIPv6(IP) then
+    if TBarevBuddy(FBuddies[i]).IPv6Address = NormalizeIPv6(IP) then
     begin
       Result := TBarevBuddy(FBuddies[i]);
       Break;
@@ -1089,7 +827,13 @@ begin
 end;
 
 function TBarevClient.AddBuddy(const BuddyNick, BuddyIPv6: string; BuddyPort: Word): TBarevBuddy;
+var
+  JID: string;
 begin
+  JID := BarevJID(BuddyNick + '@' + BuddyIPv6);
+  if (JID = '') or (JID = FMyJID) or (BuddyPort = 0) then Exit(nil);
+  Result := FindBuddyByJID(JID);
+  if Assigned(Result) then Exit;
   Result := TBarevBuddy.Create(BuddyNick, BuddyIPv6, BuddyPort);
   FBuddies.Add(Result);
   Log('INFO', 'Added buddy: ' + Result.JID);
@@ -1131,10 +875,9 @@ end;
 function TBarevClient.LoadContactsFromFile(const FileName: string): Boolean;
 var
   ContactsList: TStringList;
-  i, j: Integer;
+  i: Integer;
   Line, BuddyNick, Address: string;
-  ColonPos, PortNum: Integer;
-  TempStr: string;
+  Sep, PortNum: Integer;
 begin
   Result := False;
 
@@ -1153,29 +896,25 @@ begin
       Line := Trim(ContactsList[i]);
       if (Line = '') or (Line[1] = '#') then Continue;
 
-      // Format: nick@ipv6_address or nick@ipv6_address:port
       if ParseJID(Line, BuddyNick, Address) then
       begin
-        // Check for port - find LAST colon and see if it is followed by digits
-        ColonPos := 0;
-        for j := Length(Address) downto 1 do
+        PortNum := BAREV_DEFAULT_PORT;
+        if Address[1] = '[' then
         begin
-          if Address[j] = ':' then
-          begin
-            TempStr := Copy(Address, j + 1, Length(Address));
-            PortNum := StrToIntDef(TempStr, -1);
-            if PortNum > 0 then
-            begin
-              ColonPos := j;
-              break;
-            end;
-          end;
+          Sep := Pos(']:', Address);
+          if Sep = 0 then Continue;
+          PortNum := StrToIntDef(Copy(Address, Sep + 2, MaxInt), -1);
+          Address := Copy(Address, 2, Sep - 2);
+        end else if BarevHost(Address) = '' then
+        begin
+          { Legacy port suffixes are unambiguous only for invalid IPv6 literals. }
+          Sep := LastDelimiter(':', Address);
+          if Sep = 0 then Continue;
+          PortNum := StrToIntDef(Copy(Address, Sep + 1, MaxInt), -1);
+          SetLength(Address, Sep - 1);
         end;
-
-        if ColonPos > 0 then
-          AddBuddy(BuddyNick, Copy(Address, 1, ColonPos - 1), PortNum)
-        else
-          AddBuddy(BuddyNick, Address, BAREV_DEFAULT_PORT);
+        if (PortNum > 0) and (PortNum <= High(Word)) then
+          AddBuddy(BuddyNick, Address, PortNum);
       end;
     end;
 
@@ -1198,7 +937,7 @@ begin
   ContactsList := TStringList.Create;
   try
     ContactsList.Add('# Barev Contacts');
-    ContactsList.Add('# Format: nick@ipv6_address or nick@ipv6_address:port');
+    ContactsList.Add('# Format: nick@ipv6_address or nick@[ipv6_address]:port');
     ContactsList.Add('');
 
     for i := 0 to FBuddies.Count - 1 do
@@ -1207,7 +946,7 @@ begin
       if Buddy.Port = BAREV_DEFAULT_PORT then
         ContactsList.Add(Buddy.JID)
       else
-        ContactsList.Add(Buddy.Nick + '@' + Buddy.IPv6Address + ':' + IntToStr(Buddy.Port));
+        ContactsList.Add(Buddy.Nick + '@[' + Buddy.IPv6Address + ']:' + IntToStr(Buddy.Port));
     end;
 
     ContactsList.SaveToFile(FileName);
@@ -1224,7 +963,6 @@ var
   Buddy: TBarevBuddy;
   NewSocket: TSocket;
   Conn: TBarevConnection;
-  StreamHeader: string;
 begin
   Result := False;
 
@@ -1235,6 +973,7 @@ begin
     Exit;
   end;
 
+  if (Buddy.Pinned <> FRequirePins) or (BarevJID(FMyJID) = '') then Exit;
   // If already connected, nothing to do
   if Assigned(Buddy.Connection) then
   begin
@@ -1252,17 +991,11 @@ begin
   end;
 
   // Create connection
-  Conn := TBarevConnection.Create(Buddy, NewSocket, True);
+  Conn := TBarevConnection.Create(Buddy, NewSocket, True, FMyJID, FSeed);
   Buddy.Connection := Conn;
   Buddy.LastActivity := Now;
 
-  // Send stream header
-  StreamHeader := BuildStreamHeader(FMyJID, Buddy.JID);
-  FSocketManager.SendData(Conn.Socket, StreamHeader);
-  Conn.StreamStartSent := True;
   Conn.State := csStreamInit;
-
-  Log('INFO', 'Sent stream header to ' + BuddyJID);
   TriggerConnectionState(Buddy, csStreamInit);
 
   Result := True;
@@ -1288,31 +1021,35 @@ begin
     Exit;
   end;
 
-  MessageXML := BuildMessage(FMyJID, BuddyJID, MessageText);
-  Result := FSocketManager.SendData(Buddy.Connection.Socket, MessageXML) > 0;
+  MessageXML := BuildMessage(FMyJID, Buddy.JID, MessageText);
+  Result := SendToBuddy(Buddy, MessageXML);
 
   if Result then
-    Log('INFO', 'Sent message to ' + BuddyJID + ': ' + MessageText)
+    Log('INFO', 'Queued message to ' + BuddyJID)
   else
     Log('ERROR', 'Failed to send message to ' + BuddyJID);
 end;
 
 function TBarevClient.SendPresence(Status: TBuddyStatus; const StatusMessage: string): Boolean;
+begin
+  FMyStatus := Status;
+  FMyStatusMessage := StatusMessage;
+  Result := ResendPresence;
+end;
+
+function TBarevClient.ResendPresence: Boolean;
 var
   i: Integer;
   Buddy: TBarevBuddy;
-  AvatarUpdate: string;
 begin
   Result := True;
 
   for i := 0 to FBuddies.Count - 1 do
   begin
     Buddy := TBarevBuddy(FBuddies[i]);
-    if Assigned(Buddy.Connection) and
-       Buddy.Connection.StreamStartSent and
-       Buddy.Connection.StreamStartReceived then
+    if Assigned(Buddy.Connection) and Buddy.Connection.Stream.Ready then
     begin
-      if not SendPresenceToBuddy(Buddy.JID, Status, StatusMessage) then
+      if not SendPresenceToBuddy(Buddy.JID, FMyStatus, FMyStatusMessage) then
         Result := False;
     end;
   end;
@@ -1331,10 +1068,9 @@ begin
   Buddy := FindBuddyByJID(BuddyJID);
   if not Assigned(Buddy) or not Assigned(Buddy.Connection) then Exit;
 
-  PresenceXML := BuildPresence('', Status, StatusMessage);
-  Result := FSocketManager.SendData(Buddy.Connection.Socket, PresenceXML) > 0;
+  PresenceXML := BuildPresence(Buddy.JID, Status, StatusMessage);
 
-  if FAvatarManager.MyAvatarHash <> '' then
+  if Status <> bsOffline then
   begin
     AvatarUpdate := FAvatarManager.GenerateAvatarUpdate;
     InsertPos := Pos('</presence>', PresenceXML);
@@ -1342,7 +1078,7 @@ begin
       Insert(AvatarUpdate, PresenceXML, InsertPos);
   end;
 
-  Result := FSocketManager.SendData(Buddy.Connection.Socket, PresenceXML) > 0;
+  Result := SendToBuddy(Buddy, PresenceXML);
 
   if Result then
     Log('INFO', 'Sent presence to ' + BuddyJID + ': ' + StatusToString(Status))

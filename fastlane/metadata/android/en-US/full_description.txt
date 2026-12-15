@@ -1,0 +1,8 @@
+Barev is a peer-to-peer messenger for the Yggdrasil IPv6 network. Connect to Yggdrasil, create a Barev identity, and verify your contacts' fingerprints before chatting.
+
+• Send messages and images, share an avatar, and see typing and presence.
+• Exchange contact details as QR codes.
+• Receive direct file transfers from compatible Barev clients.
+• Move your identity, contacts, conversations, and media using encrypted backups.
+
+Barev keeps your profile and conversation history on your device.

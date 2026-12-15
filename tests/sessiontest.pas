@@ -1,0 +1,137 @@
+program SessionTest;
+
+{$mode objfpc}{$H+}
+
+uses CThreads, UnicodeDUCET, FPWideString, SysUtils, BarevTLS, BarevAddress,
+  BarevTypes, BarevStore, BarevSession, BarevPictures, Base64;
+
+const
+  Greeting = 'Բարեւ, Անի & Արամ!';
+
+var
+  A, B: TBarevStore;
+  Alice, Bob: TBarevSession;
+  Host, DirA, DirB: string;
+  Deadline: QWord;
+  Got, Sent: Boolean;
+  History: THistory;
+  Photo, SavedAvatar: string;
+
+procedure WithinDeadline;
+begin
+  if GetTickCount64 > Deadline then raise Exception.Create('Session timeout');
+end;
+
+function NewDirectory: string;
+begin
+  Result := GetTempFileName;
+  DeleteFile(Result);
+end;
+
+begin
+  SetMultiByteConversionCodePage(CP_UTF8);
+  Host := BarevHost(ParamStr(1));
+  if Host = '' then raise Exception.Create('Pass a local Yggdrasil IPv6 address');
+  DirA := NewDirectory;
+  try
+    A := TBarevStore.Create(DirA);
+    DirB := NewDirectory;
+    B := TBarevStore.Create(DirB);
+    A.Setup('Անի@' + Host, 49171);
+    B.Setup('Aram@' + Host, 49172);
+    A.Approve(B.JID, KeyHex(B.Key), '', B.Port);
+    B.Approve(A.JID, KeyHex(A.Key), '', A.Port);
+    A.Enqueue(B.JID, Greeting);
+    FreeAndNil(A);
+    A := TBarevStore.Create(DirA);
+    Alice := TBarevSession.Create(A);
+    Bob := TBarevSession.Create(B);
+    Deadline := GetTickCount64 + 15000;
+    repeat
+      Sleep(50);
+      Alice.Acquire;
+      try
+        if Alice.Error <> '' then raise Exception.Create(Alice.Error);
+        Sent := not A.History(B.JID)[0].Pending;
+      finally
+        Alice.Release;
+      end;
+      Bob.Acquire;
+      try
+        if Bob.Error <> '' then raise Exception.Create(Bob.Error);
+        History := B.History(A.JID);
+        Got := (Length(History) = 1) and (History[0].Body = Greeting)
+          and (Bob.Status(A.JID) = 'Online');
+      finally
+        Bob.Release;
+      end;
+      if GetTickCount64 > Deadline then raise Exception.Create('Session timeout');
+    until Got and Sent;
+    Alice.Acquire;
+    try Alice.Typing(B.JID,True); finally Alice.Release; end;
+    repeat
+      Sleep(40);
+      WithinDeadline;
+      Bob.Acquire;
+      try Got := Bob.Status(A.JID) = 'Typing…'; finally Bob.Release; end;
+    until Got;
+    Photo := DecodeStringBase64('iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGNITEpOSU0DAAgfAlYJqTdaAAAAAElFTkSuQmCC');
+    Alice.Acquire;
+    try
+      Alice.Typing(B.JID,False);
+      Alice.SetAvatar(Photo);
+      Alice.SendImage(B.JID,Photo);
+      SavedAvatar := A.Avatar(A.JID);
+    finally Alice.Release; end;
+    repeat
+      Sleep(40);
+      WithinDeadline;
+      Bob.Acquire;
+      try
+        History := B.History(A.JID);
+        Got := (Bob.Status(A.JID) = 'Online') and (B.Avatar(A.JID) = SavedAvatar) and
+          (Length(History) = 2) and (PictureType(History[0].Thumbnail) = 'image/jpeg') and
+          (B.ImageBytes(History[0].ID) = Photo);
+      finally Bob.Release; end;
+    until Got;
+    Alice.Acquire;
+    try Alice.SetStatus(bsAway); finally Alice.Release; end;
+    repeat
+      Sleep(40);
+      WithinDeadline;
+      Bob.Acquire;
+      try Got := Bob.Status(A.JID) = 'Away'; finally Bob.Release; end;
+    until Got;
+    Alice.Acquire;
+    try Alice.SetStatus(bsDoNotDisturb); finally Alice.Release; end;
+    repeat
+      Sleep(40);
+      WithinDeadline;
+      Bob.Acquire;
+      try Got := Bob.Status(A.JID) = 'Busy'; finally Bob.Release; end;
+    until Got;
+    Alice.Acquire;
+    try Alice.SetStatus(bsAvailable); finally Alice.Release; end;
+    repeat
+      Sleep(40);
+      WithinDeadline;
+      Bob.Acquire;
+      try Got := Bob.Status(A.JID) = 'Online'; finally Bob.Release; end;
+    until Got;
+    FreeAndNil(Bob);
+    FreeAndNil(B);
+    B := TBarevStore.Create(DirB);
+    if (B.Avatar(A.JID) <> SavedAvatar) or (B.ImageBytes(History[0].ID) <> Photo) then
+      raise Exception.Create('Lost media on reopening profile');
+    WriteLn('Pinned chat, typing, presence, avatar and persisted image: OK');
+  finally
+    Alice.Free;
+    Bob.Free;
+    A.Free;
+    B.Free;
+    DeleteFile(DirA + '/barev.sqlite');
+    DeleteFile(DirB + '/barev.sqlite');
+    RemoveDir(DirA);
+    RemoveDir(DirB);
+  end;
+end.

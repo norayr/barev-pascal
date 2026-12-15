@@ -37,4 +37,37 @@ install-units:
 build_ctest:
 		gcc -O2 -Wall test_barev_c_api.c -L. -lbarev_c_api -Wl,-rpath,'$ORIGIN' -o test_barev
 
-.PHONY: all clean install-units
+TESTDIR ?= build/tests
+ZXINGPATH = third_party/zxing/src
+TESTFLAGS = -B -gl -Cr -Co -Fu. -Fu$(ZXINGPATH) -FU$(TESTDIR) -FE$(TESTDIR)
+PYTHON ?= python3
+
+check:
+	mkdir -p $(TESTDIR)
+	$(FPC) $(TESTFLAGS) tests/contacttest.pas
+	$(FPC) $(TESTFLAGS) tests/qrtest.pas
+	$(FPC) $(TESTFLAGS) tests/crypttest.pas
+	$(FPC) $(TESTFLAGS) tests/tlstest.pas
+	$(FPC) $(TESTFLAGS) tests/streamtest.pas
+	$(FPC) $(TESTFLAGS) tests/storetest.pas
+	$(FPC) $(TESTFLAGS) tests/backuptest.pas
+	$(TESTDIR)/contacttest
+	$(TESTDIR)/qrtest
+	$(TESTDIR)/crypttest
+	$(TESTDIR)/tlstest selftest
+	$(TESTDIR)/streamtest
+	$(TESTDIR)/storetest
+	$(TESTDIR)/backuptest
+
+check-interop: check
+	$(PYTHON) "$(PURPLE)/tests/check-tls.py" $(TESTDIR)/tlstest "$(PURPLE)/tests/tls-test" \
+		$(if $(VOC_BUILD),--native "$(VOC_BUILD)/TestTLS")
+	$(PYTHON) tests/check-plugins.py $(TESTDIR)/streamtest --purple "$(PURPLE)" \
+		$(if $(VOC_BUILD),--voc "$(VOC_BUILD)")
+
+check-session:
+	mkdir -p $(TESTDIR)
+	$(FPC) $(TESTFLAGS) tests/sessiontest.pas
+	$(TESTDIR)/sessiontest "$(HOST)"
+
+.PHONY: all clean install-units check check-interop check-session

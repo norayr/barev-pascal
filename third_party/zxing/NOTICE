@@ -1,0 +1,36 @@
+Barev QR decoder
+Copyright the Barev project contributors
+
+This product includes software developed as part of ZXing.Delphi v3.13.1:
+
+  ZXing.Delphi
+  Copyright the ZXing authors and Delphi port contributors
+  https://github.com/Spelt/ZXing.Delphi
+
+  ZXing
+  Copyright the ZXing authors
+  https://github.com/zxing/zxing
+
+The included source is licensed under the Apache License, Version 2.0. A copy
+of the license is included in LICENSE.
+
+Free Pascal modifications
+------------------------
+
+The Barev project adapted the QR Code reader and its required dependencies from
+ZXing.Delphi v3.13.1 for Free Pascal 3.2.2. The adaptation includes:
+
+* Delphi mode compiler directives and Free Pascal-compatible declarations;
+* concrete local dynamic-array aliases where Free Pascal requires them;
+* Free Pascal-compatible generic collection and comparer signatures;
+* an `inherited` call for the cross-product calculation in the finder pattern;
+* an explicit alignment-pattern property implementation;
+* a signed arithmetic right-shift implementation that is safe with Free
+  Pascal range and overflow checks;
+* correction of the upstream `ZXIng.ByteSegments` unit-name typo to
+  `ZXing.ByteSegments`;
+* a QR Code-only subset containing the units needed by the Barev reader.
+
+Each included source file carries a notice identifying the Free Pascal
+adaptation. ZXing and ZXing.Delphi are trademarks or project names of their
+respective owners; this distribution does not claim endorsement by them.

@@ -1,0 +1,5 @@
+/android/
+/tests/
+/qr*-units/
+/qrtest
+/qrdecode-compile.log

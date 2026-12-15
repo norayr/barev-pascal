@@ -1,0 +1,346 @@
+package io.castleengine;
+
+import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Build;
+import android.provider.MediaStore;
+import android.widget.Toast;
+import androidx.core.content.FileProvider;
+import java.net.Inet6Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.net.SocketException;
+import java.util.Collections;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+
+public final class ServiceBarev extends ServiceAbstract {
+    private static final int REQUEST_SAVE_FILE = 4733;
+    private static final int REQUEST_PICK_PICTURE = 4732;
+    private static final int REQUEST_OPEN_BACKUP = 4734;
+    private static final int REQUEST_SAVE_BACKUP = 4735;
+    private static final int REQUEST_SAVE_QR = 4736;
+    private static final int REQUEST_PICK_QR = 4737;
+    private static final int REQUEST_CAPTURE_QR = 4738;
+    private File exportSource;
+    private File qrCameraFile;
+    private int exportRequestCode;
+    public ServiceBarev(MainActivity activity) { super(activity); }
+    @Override public String getName() { return "barev_mobile"; }
+
+    private String address() {
+        try {
+            for (NetworkInterface nic : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                for (InetAddress ip : Collections.list(nic.getInetAddresses())) {
+                    if (ip instanceof Inet6Address && ip.getAddress()[0] == 2)
+                        return ip.getHostAddress().split("%")[0];
+                }
+            }
+        } catch (SocketException | SecurityException ignored) { }
+        return "";
+    }
+
+    private byte[] readImage(Uri uri) throws IOException {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        try (InputStream input = getActivity().getContentResolver().openInputStream(uri)) {
+            if (input == null) throw new IOException();
+            byte[] buffer = new byte[16384];
+            int count;
+            while ((count = input.read(buffer)) != -1) {
+                if (output.size() + count > 16 * 1024 * 1024) throw new IOException();
+                output.write(buffer, 0, count);
+            }
+        }
+        return output.toByteArray();
+    }
+
+    private void sendQRImage(byte[] data) {
+        getActivity().runOnUiThread(() -> messageSend(new String[]{"barev-qr-image"}, data));
+    }
+
+    private void deleteQRFile() {
+        if (qrCameraFile != null) {
+            qrCameraFile.delete();
+            qrCameraFile = null;
+        }
+    }
+
+    private void deleteTemporaryOutputs() {
+        File profile = new File(getActivity().getFilesDir(), "profile");
+        new File(profile, "backup-export.barev").delete();
+        new File(profile, "backup-export.barev.tmp").delete();
+        new File(profile, "identity-qr.png").delete();
+        new File(profile, "identity-qr.png.tmp").delete();
+    }
+
+    @Override public boolean messageReceived(String[] p) {
+        Activity activity = getActivity();
+        switch (p[0]) {
+            case "barev-save":
+                if (p.length != 3) return true;
+                File source = new File(p[2]);
+                if (!new File(activity.getFilesDir(), "profile/downloads").equals(source.getParentFile()) ||
+                        !source.isFile() || !source.getName().endsWith(".file")) {
+                    messageSend(new String[]{"barev-file-error"});
+                    return true;
+                }
+                exportSource = source;
+                exportRequestCode = REQUEST_SAVE_FILE;
+                Intent save = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                save.addCategory(Intent.CATEGORY_OPENABLE);
+                save.setType("application/octet-stream");
+                save.putExtra(Intent.EXTRA_TITLE, p[1]);
+                activity.startActivityForResult(save, REQUEST_SAVE_FILE);
+                return true;
+            case "barev-save-backup":
+                if (p.length != 3) return true;
+                source = new File(p[2]);
+                if (!new File(activity.getFilesDir(), "profile/backup-export.barev").equals(source) ||
+                        !source.isFile()) {
+                    messageSend(new String[]{"barev-backup-save-error"});
+                    return true;
+                }
+                exportSource = source;
+                exportRequestCode = REQUEST_SAVE_BACKUP;
+                save = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                save.addCategory(Intent.CATEGORY_OPENABLE);
+                save.setType("application/octet-stream");
+                save.putExtra(Intent.EXTRA_TITLE, p[1]);
+                activity.startActivityForResult(save, REQUEST_SAVE_BACKUP);
+                return true;
+            case "barev-save-qr":
+                if (p.length != 3) return true;
+                source = new File(p[2]);
+                if (!new File(activity.getFilesDir(), "profile/identity-qr.png").equals(source) ||
+                        !source.isFile()) {
+                    messageSend(new String[]{"barev-qr-save-error"});
+                    return true;
+                }
+                exportSource = source;
+                exportRequestCode = REQUEST_SAVE_QR;
+                save = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                save.addCategory(Intent.CATEGORY_OPENABLE);
+                save.setType("image/png");
+                save.putExtra(Intent.EXTRA_TITLE, p[1]);
+                activity.startActivityForResult(save, REQUEST_SAVE_QR);
+                return true;
+            case "barev-open-backup":
+                Intent backup = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                backup.addCategory(Intent.CATEGORY_OPENABLE);
+                backup.setType("*/*");
+                activity.startActivityForResult(backup, REQUEST_OPEN_BACKUP);
+                return true;
+            case "barev-pick":
+                Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                pick.addCategory(Intent.CATEGORY_OPENABLE);
+                pick.setType("image/*");
+                pick.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/png", "image/jpeg"});
+                activity.startActivityForResult(pick, REQUEST_PICK_PICTURE);
+                return true;
+            case "barev-scan-qr-image":
+                Intent qrPick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                qrPick.addCategory(Intent.CATEGORY_OPENABLE);
+                qrPick.setType("image/*");
+                qrPick.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/png", "image/jpeg"});
+                activity.startActivityForResult(qrPick, REQUEST_PICK_QR);
+                return true;
+            case "barev-scan-qr-camera":
+                try {
+                    deleteQRFile();
+                    File directory = new File(activity.getCacheDir(), "barev-camera");
+                    if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException();
+                    qrCameraFile = new File(directory, "contact-qr.jpg");
+                    if (qrCameraFile.exists() && !qrCameraFile.delete()) throw new IOException();
+                    Uri photo = FileProvider.getUriForFile(activity,
+                            activity.getPackageName() + ".barev.fileprovider", qrCameraFile);
+                    Intent camera = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+                    camera.putExtra(MediaStore.EXTRA_OUTPUT, photo);
+                    camera.setClipData(ClipData.newRawUri("Barev contact QR", photo));
+                    camera.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION |
+                            Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                    activity.startActivityForResult(camera, REQUEST_CAPTURE_QR);
+                } catch (ActivityNotFoundException | IllegalArgumentException | IOException error) {
+                    deleteQRFile();
+                    messageSend(new String[]{"barev-qr-error"});
+                }
+                return true;
+            case "barev-address":
+                messageSend(new String[]{"barev-host", address()});
+                return true;
+            case "barev-copy":
+                activity.getSystemService(ClipboardManager.class)
+                    .setPrimaryClip(ClipData.newPlainText("Barev", p[1]));
+                if (Build.VERSION.SDK_INT < 33)
+                    Toast.makeText(activity, "Copied", Toast.LENGTH_SHORT).show();
+                return true;
+            case "barev-background":
+                Intent intent = new Intent(activity, BarevListener.class);
+                if (p[1].equals("on")) {
+                    if (Build.VERSION.SDK_INT >= 33 && activity.checkSelfPermission(
+                            "android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED)
+                        activity.requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 4731);
+                    if (Build.VERSION.SDK_INT >= 26) activity.startForegroundService(intent);
+                    else activity.startService(intent);
+                } else activity.stopService(intent);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    @Override public void onActivityResult(int requestCode, int resultCode, Intent intent) {
+        if (requestCode == REQUEST_OPEN_BACKUP) {
+            File target = new File(getActivity().getCacheDir(), "barev-backup-input");
+            if (resultCode != Activity.RESULT_OK || intent == null || intent.getData() == null) {
+                target.delete();
+                messageSend(new String[]{"barev-backup-open-cancelled"});
+                return;
+            }
+            new Thread(() -> {
+                try {
+                    if (target.exists() && !target.delete()) throw new IOException();
+                    try (InputStream input = getActivity().getContentResolver().openInputStream(intent.getData());
+                         OutputStream output = new FileOutputStream(target)) {
+                        if (input == null) throw new IOException();
+                        byte[] buffer = new byte[32768];
+                        int count;
+                        long total = 0;
+                        while ((count = input.read(buffer)) != -1) {
+                            total += count;
+                            if (total > 2L * 1024 * 1024 * 1024) throw new IOException();
+                            output.write(buffer, 0, count);
+                        }
+                    }
+                    messageSendFromThread(new String[]{"barev-backup-opened", target.getAbsolutePath()});
+                } catch (IOException | RuntimeException error) {
+                    target.delete();
+                    messageSendFromThread(new String[]{"barev-backup-open-error"});
+                }
+            }).start();
+            return;
+        }
+        if (requestCode == REQUEST_PICK_QR) {
+            if (resultCode != Activity.RESULT_OK || intent == null || intent.getData() == null) {
+                messageSend(new String[]{"barev-qr-cancelled"});
+                return;
+            }
+            new Thread(() -> {
+                try {
+                    byte[] data = readImage(intent.getData());
+                    sendQRImage(data);
+                } catch (IOException | RuntimeException error) {
+                    messageSendFromThread(new String[]{"barev-qr-error"});
+                }
+            }).start();
+            return;
+        }
+        if (requestCode == REQUEST_CAPTURE_QR) {
+            File source = qrCameraFile;
+            qrCameraFile = null;
+            if (resultCode != Activity.RESULT_OK || source == null || !source.isFile() ||
+                    source.length() == 0) {
+                if (source != null) source.delete();
+                messageSend(new String[]{"barev-qr-cancelled"});
+                return;
+            }
+            new Thread(() -> {
+                try {
+                    byte[] data = readImage(Uri.fromFile(source));
+                    sendQRImage(data);
+                } catch (IOException | RuntimeException error) {
+                    messageSendFromThread(new String[]{"barev-qr-error"});
+                } finally {
+                    source.delete();
+                }
+            }).start();
+            return;
+        }
+        if (requestCode == REQUEST_SAVE_FILE || requestCode == REQUEST_SAVE_BACKUP ||
+                requestCode == REQUEST_SAVE_QR) {
+            File source = exportSource;
+            exportSource = null;
+            int currentRequestCode = exportRequestCode;
+            if (resultCode != Activity.RESULT_OK || intent == null || intent.getData() == null) {
+                if (currentRequestCode == REQUEST_SAVE_BACKUP)
+                    messageSend(new String[]{"barev-backup-save-cancelled"});
+                else if (currentRequestCode == REQUEST_SAVE_QR)
+                    messageSend(new String[]{"barev-qr-save-cancelled"});
+                return;
+            }
+            if (source == null) {
+                if (currentRequestCode == REQUEST_SAVE_BACKUP)
+                    messageSend(new String[]{"barev-backup-save-error"});
+                else if (currentRequestCode == REQUEST_SAVE_QR)
+                    messageSend(new String[]{"barev-qr-save-error"});
+                else
+                    messageSend(new String[]{"barev-file-error"});
+                return;
+            }
+            new Thread(() -> {
+                try {
+                    try (InputStream input = new FileInputStream(source);
+                         OutputStream output = getActivity().getContentResolver().openOutputStream(intent.getData(), "wt")) {
+                        if (output == null) throw new IOException();
+                        byte[] buffer = new byte[32768];
+                        int count;
+                        while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
+                    }
+                    if (currentRequestCode == REQUEST_SAVE_BACKUP)
+                        messageSendFromThread(new String[]{"barev-backup-saved"});
+                    else if (currentRequestCode == REQUEST_SAVE_QR)
+                        messageSendFromThread(new String[]{"barev-qr-saved"});
+                    else
+                        messageSendFromThread(new String[]{"barev-file-saved"});
+                } catch (IOException | RuntimeException error) {
+                    if (currentRequestCode == REQUEST_SAVE_BACKUP)
+                        messageSendFromThread(new String[]{"barev-backup-save-error"});
+                    else if (currentRequestCode == REQUEST_SAVE_QR)
+                        messageSendFromThread(new String[]{"barev-qr-save-error"});
+                    else
+                        messageSendFromThread(new String[]{"barev-file-error"});
+                }
+            }).start();
+            return;
+        }
+        if (requestCode != REQUEST_PICK_PICTURE || resultCode != Activity.RESULT_OK ||
+                intent == null || intent.getData() == null) return;
+        new Thread(() -> {
+            try (InputStream input = getActivity().getContentResolver().openInputStream(intent.getData());
+                 ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+                if (input == null) throw new IOException();
+                byte[] buffer = new byte[16384];
+                int count;
+                while ((count = input.read(buffer)) != -1) {
+                    if (output.size() + count > 16 * 1024 * 1024) throw new IOException();
+                    output.write(buffer, 0, count);
+                }
+                byte[] data = output.toByteArray();
+                getActivity().runOnUiThread(() -> messageSend(new String[]{"barev-picture"}, data));
+            } catch (IOException | RuntimeException error) {
+                messageSendFromThread(new String[]{"barev-picture"});
+            }
+        }).start();
+    }
+
+    @Override public void onResume() {
+        BarevListener.visible = true;
+        BarevListener.clear(getActivity());
+    }
+    @Override public void onPause() { BarevListener.visible = false; }
+    @Override public void onDestroy() {
+        deleteQRFile();
+        new File(getActivity().getCacheDir(), "barev-backup-input").delete();
+        deleteTemporaryOutputs();
+        getActivity().stopService(new Intent(getActivity(), BarevListener.class));
+    }
+}

@@ -22,13 +22,13 @@ type
     FMyAvatarMimeType: string;
     FAvatarCacheDir: string;
 
-    function DetectMimeType(const FileName: string): string;
   public
     constructor Create(const ACacheDir: string = '');
     destructor Destroy; override;
 
     { Load user's avatar }
     function LoadMyAvatar(const FilePath: string): Boolean;
+    function SetMyAvatar(const Data: string): Boolean;
     procedure ClearMyAvatar;
 
     { Save buddy's avatar to cache }
@@ -53,7 +53,7 @@ type
 implementation
 
 uses
-  BarevXML;
+  BarevXML, BarevPictures;
 
 { TBarevAvatarManager }
 
@@ -66,9 +66,6 @@ begin
   else
     FAvatarCacheDir := GetUserDir + '.barev' + PathDelim + 'avatars';
 
-  // Create cache directory if it doesn't exist
-  if not DirectoryExists(FAvatarCacheDir) then
-    ForceDirectories(FAvatarCacheDir);
 end;
 
 destructor TBarevAvatarManager.Destroy;
@@ -76,29 +73,28 @@ begin
   inherited;
 end;
 
-function TBarevAvatarManager.DetectMimeType(const FileName: string): string;
+function TBarevAvatarManager.SetMyAvatar(const Data: string): Boolean;
 var
-  Ext: string;
+  Mime: string;
 begin
-  Ext := LowerCase(ExtractFileExt(FileName));
-
-  case Ext of
-    '.png': Result := 'image/png';
-    '.jpg', '.jpeg': Result := 'image/jpeg';
-    '.gif': Result := 'image/gif';
-    '.bmp': Result := 'image/bmp';
-    '.webp': Result := 'image/webp';
-  else
-    Result := 'application/octet-stream';
+  if Data = '' then
+  begin
+    ClearMyAvatar;
+    Exit(True);
   end;
+  Mime := PictureType(Data,2048);
+  Result := (Length(Data) <= MaxAvatarBytes) and (Mime <> '');
+  if not Result then Exit;
+  FMyAvatarPath := '';
+  FMyAvatarMimeType := Mime;
+  FMyAvatarData := EncodeStringBase64(Data);
+  FMyAvatarHash := PictureHash(Data);
 end;
 
 function TBarevAvatarManager.LoadMyAvatar(const FilePath: string): Boolean;
 var
   FileStream: TFileStream;
-  MemStream: TMemoryStream;
-  Base64Stream: TStringStream;
-  Encoder: TBase64EncodingStream;
+  Data: string;
 begin
   Result := False;
 
@@ -106,51 +102,19 @@ begin
     Exit;
 
   try
-    // Load file into memory
     FileStream := TFileStream.Create(FilePath, fmOpenRead or fmShareDenyWrite);
     try
-      MemStream := TMemoryStream.Create;
-      try
-        MemStream.CopyFrom(FileStream, FileStream.Size);
-        MemStream.Position := 0;
-
-        // Encode to Base64
-        Base64Stream := TStringStream.Create('');
-        try
-          Encoder := TBase64EncodingStream.Create(Base64Stream);
-          try
-            Encoder.CopyFrom(MemStream, MemStream.Size);
-          finally
-            Encoder.Free;
-          end;
-
-          FMyAvatarData := Base64Stream.DataString;
-        finally
-          Base64Stream.Free;
-        end;
-      finally
-        MemStream.Free;
-      end;
+      if (FileStream.Size < 1) or (FileStream.Size > MaxAvatarBytes) then Exit;
+      SetLength(Data,FileStream.Size);
+      FileStream.ReadBuffer(Data[1],Length(Data));
     finally
       FileStream.Free;
     end;
 
-    // Detect MIME type
-    FMyAvatarMimeType := DetectMimeType(FilePath);
-    FMyAvatarPath := FilePath;
-
-    // Compute hash
-    FMyAvatarHash := ComputeSHA1Hash(FMyAvatarData);
-
-    Result := True;
+    Result := SetMyAvatar(Data);
+    if Result then FMyAvatarPath := FilePath;
   except
-    on E: Exception do
-    begin
-      FMyAvatarData := '';
-      FMyAvatarHash := '';
-      FMyAvatarMimeType := '';
-      FMyAvatarPath := '';
-    end;
+    on E: Exception do Result := False;
   end;
 end;
 
@@ -171,7 +135,7 @@ var
 begin
   Result := '';
 
-  if AvatarData = '' then
+  if (AvatarData = '') or not ForceDirectories(FAvatarCacheDir) then
     Exit;
 
   // Determine file extension from MIME type
@@ -253,7 +217,7 @@ var
   PhotoStart, PhotoEnd: Integer;
   TypeStart, TypeEnd: Integer;
   BinvalStart, BinvalEnd: Integer;
-  PhotoXML: string;
+  PhotoXML, Data: string;
 begin
   Result := False;
   AvatarData := '';
@@ -283,8 +247,9 @@ begin
   if (BinvalStart > 0) and (BinvalEnd > 0) then
   begin
     AvatarData := Copy(PhotoXML, BinvalStart + 8, BinvalEnd - BinvalStart - 8);
-    // Compute hash
-    Hash := ComputeSHA1Hash(AvatarData);
+    Data := DecodeBytes(AvatarData,MaxAvatarBytes);
+    if (MimeType = '') or (PictureType(Data,2048) <> MimeType) then Exit;
+    Hash := PictureHash(Data);
     Result := True;
   end;
 end;

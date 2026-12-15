@@ -1,0 +1,1 @@
+First Android preview: verified peer-to-peer chat, image sharing, QR contacts, and encrypted account backups.
