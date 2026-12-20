@@ -4,8 +4,8 @@ umask 077
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 libs=$(realpath "${1:?usage: android-play.sh native-library-directory [version] [version-code]}")
-version=${2:-0.2}
-code=${3:-2}
+version=${2:-0.3}
+code=${3:-3}
 [[ $version =~ ^[0-9]+(\.[0-9]+)*$ ]] || exit 2
 [[ $code =~ ^[1-9][0-9]*$ ]] || exit 2
 

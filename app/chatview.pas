@@ -8,7 +8,8 @@ implementation
 
 uses UnicodeDUCET, FPWideString, Classes, SysUtils, DateUtils, Math, CastleWindow, CastleUIControls,
   CastleControls, CastleFonts, CastleColors, CastleVectors, CastleKeysMouse,
-  CastleUnicode, CastleUriUtils, BarevNet, BarevAddress, BarevTypes,
+  CastleUnicode, CastleUriUtils, CastleGLUtils, CastleRenderContext,
+  CastleInternalRichText, CastleRectangles, BarevNet, BarevAddress, BarevTypes,
   BarevTLS, BarevStore, BarevSession, BarevPictures, BarevDirect, BarevQR,
   BarevQRCode, BarevQRDecode, CastleImages
   {$ifdef android}, CastleMessaging, CastleStringUtils{$endif};
@@ -23,6 +24,7 @@ const
   RowAction = 100;
   PictureAction = 1000000;
   SaveFileAction = PictureAction + 40;
+  DraftLineSpacing = 3;
 
 type
   TBarevEdit = class(TCastleEdit)
@@ -30,20 +32,46 @@ type
     function Press(const Event: TInputPressRelease): Boolean; override;
   end;
 
+  TChatEdit = class(TBarevEdit)
+  private
+    FScissor: TScissor;
+    FBlinkTime: Single;
+    FRichText: TRichText;
+    FLastText: string;
+    FLastWidth: Single;
+    function WrappedText: TRichText;
+  protected
+    procedure DoChange; override;
+  public
+    constructor Create(AOwner: TComponent); override;
+    destructor Destroy; override;
+    procedure Render; override;
+    procedure Update(const SecondsPassed: Single; var HandleInput: Boolean); override;
+    procedure FontChanged; override;
+    function WrappedHeight: Single;
+  end;
+
+  TBarevBubble = class(TCastleRectangleControl)
+  public
+    Body: string;
+  end;
+
   TPage = (pgSetup, pgContacts, pgIdentity, pgAdd, pgScan, pgVerify, pgRemove,
-    pgChat, pgPicture, pgError, pgBackup, pgRestore, pgQR);
+    pgChat, pgPicture, pgPreview, pgError, pgBackup, pgRestore, pgQR);
   TAction = (acBack, acSetup, acAdd, acIdentity, acCompare, acApprove, acSend,
     acCopyAddress, acCopyKey, acEdit, acMore, acRecent, acDetect, acBackground,
     acRemove, acConfirmRemove, acPicture, acAvatar, acClearAvatar, acOnline, acAway,
     acDND, acAccept, acDecline, acAcceptFile, acDeclineFile, acExportBackup,
     acRestoreBackup, acSaveBackup, acImportBackup, acShowQR, acSaveQR,
-    acCopyQR, acScan, acScanCamera, acScanImage);
+    acCopyQR, acScan, acScanCamera, acScanImage, acSendPicture, acCancelPicture,
+    acSavePicture, acCopyInput, acPasteInput, acPasteAddress, acPasteKey);
   TChatView = class(TCastleView)
   private
     Store: TBarevStore;
     Session: TBarevSession;
     Profile, Peer, Previous, Notice, LastDraft, PickerPeer: string;
     BackupPath, BackupPassword, ViewedQR: string;
+    PendingImage: string;
     Page, BackupReturnPage: TPage;
     Rows: TContacts;
     PictureIDs: array[0..39] of Int64;
@@ -51,13 +79,26 @@ type
     ViewedImage: string;
     Fields: array[0..3] of string;
     Edits: array[0..3] of TCastleEdit;
-    ChatEdit, BackupEdit: TCastleEdit;
+    ChatEdit: TChatEdit;
+    BackupEdit: TCastleEdit;
+    HoldTarget: TCastleUserInterface;
+    HoldStart: TVector2;
+    HoldTime: QWord;
+    EditMenu: TCastleRectangleControl;
+    MenuCopy, MenuPaste: TCastleButton;
+    MenuTarget: TCastleEdit;
+    {$ifdef android}
+    PasteTarget: TCastleEdit;
+    PasteRequest: QWord;
+    {$endif}
     Dynamic: TComponent;
     Area: TCastleScrollView;
     Revision: QWord;
     Before, Oldest: Int64;
-    Dirty, Background, Editing: Boolean;
-    W, H: Single;
+    Dirty, Background, Editing, YggdrasilOffline: Boolean;
+    LastYggdrasilCheck: QWord;
+    {$ifdef android}SavingPicture: Boolean;{$endif}
+    W, H, ContentTop: Single;
     LastPixelsWidth: Cardinal;
     AndroidScale, KeyboardInset: Single;
     procedure Switch(ToPage: TPage);
@@ -82,6 +123,15 @@ type
     procedure StyleEdit(E: TCastleEdit; const Hint: string; MaxLength: Cardinal);
     procedure SaveFields;
     procedure CopyText(const S: string);
+    procedure ShowEditMenu(E: TCastleEdit);
+    procedure HideEditMenu;
+    procedure EditChanged(Sender: TObject);
+    procedure RequestPaste(E: TCastleEdit);
+    procedure PasteText(E: TCastleEdit; const S: string);
+    procedure BeginHold(const Sender: TCastleUserInterface;
+      const Event: TInputPressRelease; var Handled: Boolean);
+    procedure UpdateHold;
+    procedure LongPress(const Sender: TCastleUserInterface);
     procedure ChooseBackup;
     procedure ExportBackup;
     procedure ImportBackup;
@@ -91,9 +141,13 @@ type
     function BuildQRPayload: string;
     function BuildQR: string;
     procedure SelectPicture(Avatar: Boolean);
-    procedure UsePicture(const Data: string);
+    procedure PreviewPicture(const Data: string);
+    procedure SendPendingPicture;
+    procedure ClosePreview;
+    procedure SavePicture;
     procedure ExportFile(const SuggestedName, SourcePath: string);
-    procedure ShowPicture(Host: TCastleUserInterface; const Data: string; X,Y,Side: Single);
+    function ShowPicture(Host: TCastleUserInterface; const Data: string; X,Y,Side: Single): Boolean;
+    procedure UpdateAddress(const Address: string; AutoFill: Boolean);
     {$ifdef android}
     function Received(const Parts: TCastleStringList; const Data: TMemoryStream): Boolean;
     {$endif}
@@ -102,6 +156,7 @@ type
     procedure Stop; override;
     procedure Resize; override;
     procedure Update(const SecondsPassed: Single; var HandleInput: Boolean); override;
+    function PreviewPress(const Event: TInputPressRelease): Boolean; override;
     function Press(const Event: TInputPressRelease): Boolean; override;
   end;
 
@@ -291,19 +346,75 @@ begin
   finally
     F.Free;
   end;
-  UsePicture(Data);
+  PreviewPicture(Data);
   {$endif}
 end;
 
-procedure TChatView.UsePicture(const Data: string);
+procedure TChatView.PreviewPicture(const Data: string);
 begin
-  if PictureType(Data) = '' then raise EBarevStore.Create('Choose a static PNG or JPEG up to 16 megapixels');
+  if (PickerPeer = '') and (Page <> pgIdentity) then Exit;
+  if (PickerPeer <> '') and ((Page <> pgChat) or (Peer <> PickerPeer)) then Exit;
+  if PictureType(Data) = '' then
+    raise EBarevStore.Create('Choose a static PNG or JPEG up to 16 megapixels');
+  SaveFields;
+  PendingImage := Data;
+  Switch(pgPreview);
+end;
+
+procedure TChatView.SendPendingPicture;
+begin
+  if PendingImage = '' then Exit;
   Session.Acquire;
   try
-    if PickerPeer = '' then Session.SetAvatar(Data)
-    else Session.SendImage(PickerPeer,Data);
+    if PickerPeer = '' then Session.SetAvatar(PendingImage)
+    else Session.SendImage(PickerPeer,PendingImage);
   finally
     Session.Release;
+  end;
+  ClosePreview;
+  if Page = pgIdentity then Notice := 'Avatar updated';
+end;
+
+procedure TChatView.ClosePreview;
+begin
+  PendingImage := '';
+  if PickerPeer = '' then Switch(pgIdentity) else Switch(pgChat);
+  PickerPeer := '';
+end;
+
+procedure TChatView.SavePicture;
+var
+  Mime, Ext, FileName, Target: string;
+  Stream: TFileStream;
+begin
+  Mime := PictureType(ViewedImage);
+  if Mime = '' then raise EBarevStore.Create('Cannot save this image');
+  if Mime = 'image/png' then Ext := '.png' else Ext := '.jpg';
+  FileName := 'barev-' + FormatDateTime('yyyymmdd-hhnnss-zzz', Now) + Ext;
+  {$ifdef android}
+  if SavingPicture then Exit;
+  Target := Profile + '/picture-export' + Ext;
+  {$else}
+  Target := FilenameToUriSafe(IncludeTrailingPathDelimiter(GetUserDir) + FileName);
+  if not Window.FileDialog('Save image', Target, False, 'Image|*.png;*.jpg;*.jpeg') then Exit;
+  Target := UriToFilenameSafe(Target);
+  {$endif}
+  try
+    Stream := TFileStream.Create(Target, fmCreate, &600);
+    try
+      Stream.WriteBuffer(ViewedImage[1], Length(ViewedImage));
+    finally
+      Stream.Free;
+    end;
+    {$ifdef android}
+    Messaging.Send(['barev-save-picture', FileName, Target, Mime]);
+    SavingPicture := True;
+    {$else}
+    Notice := 'Image saved';
+    {$endif}
+  except
+    {$ifdef android}DeleteFile(Target);{$endif}
+    raise;
   end;
 end;
 
@@ -329,12 +440,13 @@ begin
   {$endif}
 end;
 
-procedure TChatView.ShowPicture(Host: TCastleUserInterface; const Data: string; X,Y,Side: Single);
+function TChatView.ShowPicture(Host: TCastleUserInterface; const Data: string; X,Y,Side: Single): Boolean;
 var
   S: TStringStream;
   Image: TCastleImageControl;
   Mime: string;
 begin
+  Result := False;
   Mime := PictureType(Data);
   if Mime = '' then Exit;
   Image := TCastleImageControl.Create(Dynamic);
@@ -352,8 +464,10 @@ begin
   Image.ProportionalScaling := psFit;
   Image.Width := Side;
   Image.Height := Side;
-  Image.Translation := Vector2(X,Y);
+  Image.Translation := Vector2(X + (Side-Image.EffectiveWidth)/2,
+    Y + (Side-Image.EffectiveHeight)/2);
   Host.InsertFront(Image);
+  Result := True;
 end;
 
 function Nick(const Address: string): string;
@@ -396,6 +510,9 @@ var
   HadKeyboard: Boolean;
 {$endif}
 begin
+  { The keyboard target also receives touches outside its bounds. }
+  if Event.IsMouseButton(TCastleMouseButton.buttonLeft) and
+    not RenderRect.Contains(Event.Position) then Exit(False);
   {$ifdef android}
   HadKeyboard := Container.ForceCaptureInput = Self;
   {$endif}
@@ -409,11 +526,103 @@ begin
   {$endif}
 end;
 
+constructor TChatEdit.Create(AOwner: TComponent);
+begin
+  inherited;
+  FScissor := TScissor.Create;
+  AutoSizeHeight := False;
+end;
+
+destructor TChatEdit.Destroy;
+begin
+  FreeAndNil(FRichText);
+  FScissor.Free;
+  inherited;
+end;
+
+procedure TChatEdit.FontChanged;
+begin
+  FreeAndNil(FRichText);
+  inherited;
+end;
+
+procedure TChatEdit.DoChange;
+begin
+  FBlinkTime := 0;
+  inherited;
+end;
+
+procedure TChatEdit.Update(const SecondsPassed: Single; var HandleInput: Boolean);
+begin
+  inherited;
+  FBlinkTime := Frac(FBlinkTime + SecondsPassed);
+end;
+
+function TChatEdit.WrappedText: TRichText;
+var
+  Available: Single;
+  S: string;
+begin
+  CheckFontChanged;
+  Available := Max(1, (Width - 2*Padding)*UIScale - Font.TextWidth('|'));
+  if Text = '' then S := Placeholder else S := Text;
+  if (FRichText = nil) or (S <> FLastText) or (Available <> FLastWidth) then
+  begin
+    FreeAndNil(FRichText);
+    FLastText := S;
+    FLastWidth := Available;
+    { TStringList.Text discards the final line terminator. }
+    FRichText := TRichText.Create(Font, S + #10, False);
+    FRichText.Wrap(Available);
+    FRichText.Width;
+  end;
+  Result := FRichText;
+end;
+
+function TChatEdit.WrappedHeight: Single;
+var
+  N: Integer;
+begin
+  N := Min(6, WrappedText.Count);
+  Result := Max(40, Ceil(N*Font.Height/UIScale + (N-1)*DraftLineSpacing + 2*Padding));
+end;
+
+procedure TChatEdit.Render;
+var
+  Lines: TRichText;
+  R: TFloatRectangle;
+  Tint: TCastleColor;
+  Baseline, Caret, Spacing: Single;
+begin
+  Lines := WrappedText;
+  DrawRectangle(RenderRect, BackgroundColor);
+  R := RenderRect.Grow(-Padding*UIScale, -Padding*UIScale);
+  if Text = '' then Tint := PlaceholderColor
+  else if Focused then Tint := FocusedColor
+  else Tint := UnfocusedColor;
+  { Keep the last line and the insertion point visible for long drafts. }
+  Spacing := DraftLineSpacing*UIScale;
+  Baseline := R.Bottom + Font.DescenderHeight +
+    Max(0, (R.Height - Lines.Count*Font.Height - (Lines.Count-1)*Spacing)/2);
+  FScissor.Rect := R.Round;
+  FScissor.Enabled := True;
+  try
+    Lines.Print(R.Left, Baseline, Tint, Spacing);
+    if Focused and Enabled and (FBlinkTime < 0.5) then
+    begin
+      Caret := R.Left;
+      if Text <> '' then Caret := Caret + Lines.Last.KnownWidth;
+      Font.Print(Caret, Baseline, FocusedColor, '|');
+    end;
+  finally
+    FScissor.Enabled := False;
+  end;
+end;
+
 procedure TChatView.Start;
 begin
   inherited;
-  ChatEdit := TBarevEdit.Create(Self);
-  ChatEdit.AutoSizeHeight := False;
+  ChatEdit := TChatEdit.Create(Self);
   StyleEdit(ChatEdit, 'Write a message', 4096);
   ChatEdit.KeepInFront := True;
   ChatEdit.Exists := False;
@@ -461,6 +670,8 @@ begin
     DeleteFile(Profile + '/identity-qr.png');
     DeleteFile(Profile + '/identity-qr.png.tmp');
     {$ifdef android}
+    DeleteFile(Profile + '/picture-export.png');
+    DeleteFile(Profile + '/picture-export.jpg');
     if BackupPath <> '' then
     begin
       DeleteFile(BackupPath);
@@ -508,17 +719,40 @@ var
   IPs: TStringList;
 {$endif}
 begin
+  LastYggdrasilCheck := GetTickCount64;
   {$ifdef android}
-  Messaging.Send(['barev-address']);
+  if Page = pgSetup then Messaging.Send(['barev-address', 'detect'])
+  else Messaging.Send(['barev-address', 'status']);
   {$else}
   IPs := GetLocalYggdrasilIPs;
   try
-    if IPs.Count > 0 then Fields[1] := BarevHost(IPs[0]);
+    if IPs.Count > 0 then UpdateAddress(IPs[0], Page = pgSetup)
+    else UpdateAddress('', Page = pgSetup);
   finally
     IPs.Free;
   end;
   {$endif}
-  Dirty := True;
+end;
+
+procedure TChatView.UpdateAddress(const Address: string; AutoFill: Boolean);
+var
+  Host: string;
+begin
+  Host := BarevHost(Address);
+  if AutoFill and (Page = pgSetup) then
+  begin
+    if Host <> '' then
+    begin
+      Fields[1] := Host;
+      if Edits[1] <> nil then Edits[1].Text := Host;
+    end else Notice := 'Start Yggdrasil, then tap Detect.';
+    Dirty := True;
+  end;
+  if YggdrasilOffline <> (Host = '') then
+  begin
+    YggdrasilOffline := Host = '';
+    if Page in [pgChat,pgContacts] then Dirty := True;
+  end;
 end;
 
 procedure TChatView.CopyText(const S: string);
@@ -530,6 +764,137 @@ begin
   {$endif}
 end;
 
+procedure TChatView.ShowEditMenu(E: TCastleEdit);
+const
+  ItemWidth = 82;
+  MenuHeight = 44;
+var
+  X, Y: Single;
+begin
+  if EditMenu = nil then
+  begin
+    EditMenu := Panel(Self,0,0,ItemWidth*2,MenuHeight,Teal);
+    MenuCopy := Button(EditMenu,0,0,ItemWidth,MenuHeight,'Copy',Ord(acCopyInput));
+    MenuPaste := Button(EditMenu,0,0,ItemWidth,MenuHeight,'Paste',Ord(acPasteInput));
+  end;
+  MenuTarget := E;
+  MenuCopy.Exists := (E.PasswordChar = #0) and (E.Text <> '');
+  if MenuCopy.Exists then EditMenu.Width := 2*ItemWidth else EditMenu.Width := ItemWidth;
+  MenuPaste.Translation := Vector2(EditMenu.Width-ItemWidth,0);
+  X := E.Translation.X + (E.Width-EditMenu.Width)/2;
+  Y := E.Translation.Y + E.EffectiveHeight + 5;
+  EditMenu.Translation := Vector2(EnsureRange(X,4,W-EditMenu.Width-4),Y);
+  EditMenu.Exists := True;
+end;
+
+procedure TChatView.HideEditMenu;
+begin
+  MenuTarget := nil;
+  if EditMenu <> nil then EditMenu.Exists := False;
+end;
+
+procedure TChatView.EditChanged(Sender: TObject);
+begin
+  HideEditMenu;
+end;
+
+function TChatView.PreviewPress(const Event: TInputPressRelease): Boolean;
+begin
+  if (MenuTarget <> nil) and Event.IsMouseButton(TCastleMouseButton.buttonLeft)
+    and not EditMenu.RenderRect.Contains(Event.Position) then HideEditMenu;
+  Result := inherited;
+end;
+
+procedure TChatView.RequestPaste(E: TCastleEdit);
+begin
+  {$ifdef android}
+  Inc(PasteRequest);
+  PasteTarget := E;
+  Messaging.Send(['barev-paste', IntToStr(PasteRequest)]);
+  {$else}
+  PasteText(E, Clipboard.AsText);
+  {$endif}
+end;
+
+procedure TChatView.PasteText(E: TCastleEdit; const S: string);
+var
+  Value, Problem: string;
+  C: Char;
+begin
+  Value := S;
+  if (E <> ChatEdit) and (E <> BackupEdit) then Value := Trim(Value);
+  if (Page = pgAdd) and (E = Edits[1]) then
+    for C in [#9,#10,#13,' '] do Value := StringReplace(Value,C,'',[rfReplaceAll]);
+  Problem := '';
+  if Value = '' then Problem := 'No text to paste';
+  for C in Value do
+    if (C < ' ') and not ((E = ChatEdit) and (C in [#9,#10,#13])) then
+    begin
+      Problem := 'Cannot paste this text into a single field';
+      Break;
+    end;
+  if E = ChatEdit then Value := E.Text + Value;
+  if Length(Value) > E.MaxLength then Problem := 'Text is too long to paste';
+  if Problem <> '' then
+  begin
+    {$ifdef android}
+    Messaging.Send(['barev-paste-error', Problem]);
+    {$else}
+    SaveFields;
+    Notice := Problem;
+    Dirty := True;
+    {$endif}
+    Exit;
+  end;
+  E.Text := Value;
+  SaveFields;
+  {$ifdef android}
+  { Synchronize the keyboard's composing buffer with the edited text. }
+  if Container.ForceCaptureInput = E then
+    Container.ShowOnScreenKeyboard(E,Value,E.PasswordChar <> #0);
+  {$endif}
+end;
+
+procedure TChatView.BeginHold(const Sender: TCastleUserInterface;
+  const Event: TInputPressRelease; var Handled: Boolean);
+begin
+  {$ifdef android}
+  if (Sender is TCastleEdit) and Event.IsKey(keyV,[mkCtrl]) then
+  begin
+    HideEditMenu;
+    RequestPaste(TCastleEdit(Sender));
+    Handled := True;
+    Exit;
+  end;
+  {$endif}
+  if not Event.IsMouseButton(TCastleMouseButton.buttonLeft) or
+    (Event.FingerIndex <> 0) then Exit;
+  { Leave pointer capture to the scroll view so dragging can start immediately. }
+  HoldTarget := Sender;
+  HoldStart := Event.Position;
+  HoldTime := GetTickCount64;
+end;
+
+procedure TChatView.UpdateHold;
+begin
+  if HoldTarget = nil then Exit;
+  if not (TCastleMouseButton.buttonLeft in Container.MousePressed) or
+    (Container.TouchesCount > 1) or
+    ((Container.MousePosition - HoldStart).Length > 20*UIScale) then
+    HoldTarget := nil
+  else if GetTickCount64 - HoldTime >= 500 then
+  begin
+    LongPress(HoldTarget);
+    HoldTarget := nil;
+  end;
+end;
+
+procedure TChatView.LongPress(const Sender: TCastleUserInterface);
+begin
+  if Sender is TBarevBubble then CopyText(TBarevBubble(Sender).Body)
+  else ShowEditMenu(TCastleEdit(Sender));
+end;
+
 {$ifdef android}
 function TChatView.Received(const Parts: TCastleStringList; const Data: TMemoryStream): Boolean;
 var
@@ -538,8 +903,26 @@ var
 begin
   if Parts.Count = 0 then Exit(False);
   Result := True;
-  if Parts[0] = 'barev-file-saved' then Notice := 'File saved'
+  if Parts[0] = 'barev-paste-result' then
+  begin
+    if (PasteTarget <> nil) and (Parts[1] = IntToStr(PasteRequest)) then
+    begin
+      Bytes := '';
+      if (Data <> nil) and (Data.Size > 0) then
+        SetString(Bytes,PAnsiChar(Data.Memory),Data.Size);
+      PasteText(PasteTarget,Bytes);
+      PasteTarget := nil;
+    end;
+    Exit;
+  end else if Parts[0] = 'barev-file-saved' then Notice := 'File saved'
   else if Parts[0] = 'barev-file-error' then Notice := 'Could not save the file'
+  else if Parts[0] = 'barev-picture-save' then
+  begin
+    SavingPicture := False;
+    if Parts[1] = 'saved' then Notice := 'Saved to Pictures/Barev'
+    else if Parts[1] = 'cancelled' then Notice := 'Image was not saved'
+    else Notice := 'Could not save the image';
+  end
   else if Parts[0] = 'barev-backup-opened' then
   begin
     if (Parts.Count > 1) and FileExists(Parts[1]) then
@@ -600,7 +983,7 @@ begin
       if (Data = nil) or (Data.Size = 0) or (Data.Size > MaxImageBytes) then
         raise EBarevStore.Create('Choose an image up to 16 MiB');
       SetString(Bytes,PAnsiChar(Data.Memory),Data.Size);
-      UsePicture(Bytes);
+      PreviewPicture(Bytes);
     except
       on E: Exception do Notice := E.Message;
     end;
@@ -609,12 +992,13 @@ begin
     Inset := 0;
     if (Parts.Count > 1) and (Container.UIScale > 0) then
       Inset := StrToIntDef(Parts[1], 0) / Container.UIScale;
+    if KeyboardInset = Inset then Exit;
     KeyboardInset := Inset;
+    if Page <> pgChat then Exit;
   end else if Parts[0] = 'barev-host' then
   begin
-    if (Page = pgSetup) and (Parts.Count > 1) and (BarevHost(Parts[1]) <> '') then
-      Fields[1] := BarevHost(Parts[1])
-    else Notice := 'Start Yggdrasil, then tap Detect.';
+    UpdateAddress(Parts[1], Parts[2] = 'detect');
+    Exit;
   end else Exit(False);
   Dirty := True;
 end;
@@ -622,6 +1006,9 @@ end;
 
 procedure TChatView.Switch(ToPage: TPage);
 begin
+  HoldTarget := nil;
+  HideEditMenu;
+  {$ifdef android}PasteTarget := nil;{$endif}
   if Page in [pgBackup, pgRestore] then
   begin
     BackupPassword := '';
@@ -656,8 +1043,18 @@ begin
 end;
 
 procedure TChatView.Click(Sender: TObject);
+var
+  Action: Integer;
 begin
-  Act(TCastleButton(Sender).Tag);
+  Action := TCastleButton(Sender).Tag;
+  case Action of
+    Ord(acCopyInput): CopyText(MenuTarget.Text);
+    Ord(acPasteInput): RequestPaste(MenuTarget);
+    Ord(acPasteAddress): RequestPaste(Edits[0]);
+    Ord(acPasteKey): RequestPaste(Edits[1]);
+    else Act(Action);
+  end;
+  HideEditMenu;
 end;
 
 procedure TChatView.Act(Action: Integer);
@@ -695,6 +1092,7 @@ begin
       acBack:
         case Page of
           pgVerify, pgRemove: Switch(pgAdd);
+          pgPreview: ClosePreview;
           pgPicture:
             begin
               ViewedImage := '';
@@ -752,6 +1150,9 @@ begin
         end;
       acScanImage: SelectQRImage;
       acPicture, acAvatar: SelectPicture(Action = Ord(acAvatar));
+      acSendPicture: SendPendingPicture;
+      acCancelPicture: ClosePreview;
+      acSavePicture: SavePicture;
       acClearAvatar:
         begin
           Session.Acquire;
@@ -917,6 +1318,8 @@ end;
 
 procedure TChatView.StyleEdit(E: TCastleEdit; const Hint: string; MaxLength: Cardinal);
 begin
+  E.OnPress := @BeginHold;
+  E.OnChange := @EditChanged;
   E.Placeholder := Hint;
   E.FontSize := 16;
   E.Padding := 10;
@@ -949,11 +1352,11 @@ begin
   if ChatEdit = nil then Exit;
   ChatEdit.Exists := True;
   ChatEdit.Width := AW;
-  ChatEdit.Height := 40;
   ChatEdit.Translation := Vector2(X,Y);
   if not ChatEdit.Focused and (ChatEdit.Text <> Fields[3]) then
     ChatEdit.Text := Fields[3];
   InsertFrontIfNotExists(ChatEdit);
+  ChatEdit.Height := ChatEdit.WrappedHeight;
 end;
 
 procedure TChatView.ScrollBox(Y1, Y2: Single);
@@ -982,11 +1385,11 @@ begin
   Button(Self,W-94,H-54,88,44,'+ Contact',Ord(acAdd));
   if Length(Rows) = 0 then
   begin
-    TextAt(Self,22,H-139,21,'Your contacts',Ink);
-    TextAt(Self,22,H-216,15,'Share your address and public key from My ID. Add a contact and compare fingerprints before chatting.',Muted).MaxWidth := W-44;
+    TextAt(Self,22,ContentTop-75,21,'Your contacts',Ink);
+    TextAt(Self,22,ContentTop-152,15,'Share your address and public key from My ID. Add a contact and compare fingerprints before chatting.',Muted).MaxWidth := W-44;
     Exit;
   end;
-  ScrollBox(0, H-64);
+  ScrollBox(0, ContentTop);
   Area.ScrollArea.Height := Length(Rows)*80;
   for I := 0 to High(Rows) do
   begin
@@ -1009,32 +1412,28 @@ var
   Messages: THistory;
   Msg: TChatMessage;
   Y,X,BW,BH: Single;
-  Bubble: TCastleRectangleControl;
+  Bubble: TBarevBubble;
   Body: TCastleLabel;
   Stamp: string;
-  ChatBottom: Single;
+  InputY, ChatBottom: Single;
   Offer: Integer;
   ImageIndex, FileIndex, Percent: Integer;
   OpenButton: TCastleButton;
   Direct: TDirectReceiver;
-  {$ifdef android}Kb: Single;{$endif}
 begin
   TextAt(Self,84,H-31,18,ShortText(Nick(Peer),Trunc((W-175)/12)),White);
   TextAt(Self,84,H-51,13,Session.Status(Peer),Mint);
   Button(Self,W-82,H-54,76,44,'Key',Ord(acEdit));
   ShowPicture(Self,Session.AvatarPreview(Peer),W-133,H-55,44);
   {$ifdef android}
-  Kb := KeyboardInset;
-  Button(Self,8,32+Kb,60,42,'Image',Ord(acPicture),True);
-  ChatInput(74,32+Kb,W-168);
-  Button(Self,W-86,32+Kb,74,40,'Send',Ord(acSend));
-  ChatBottom := 86+Kb;
+  InputY := 32+KeyboardInset;
   {$else}
-  Button(Self,8,12,60,42,'Image',Ord(acPicture),True);
-  ChatInput(74,12,W-168);
-  Button(Self,W-86,12,74,40,'Send',Ord(acSend));
-  ChatBottom := 66;
+  InputY := 12;
   {$endif}
+  Button(Self,8,InputY,60,42,'Image',Ord(acPicture),True);
+  ChatInput(74,InputY,W-168);
+  Button(Self,W-86,InputY,74,40,'Send',Ord(acSend));
+  ChatBottom := InputY + Max(ChatEdit.Height,42) + 12;
   Offer := Session.OfferSize(Peer);
   if Offer > 0 then
   begin
@@ -1054,7 +1453,7 @@ begin
       '  ·  '+IntToStr(Direct.Size)+' B',Ink);
     ChatBottom := ChatBottom+72;
   end;
-  ScrollBox(ChatBottom,H-64);
+  ScrollBox(ChatBottom,ContentTop);
   if Before = 0 then Store.MarkRead(Peer);
   Messages := Store.History(Peer, Before);
   Y := 8;
@@ -1070,7 +1469,13 @@ begin
   for Msg in Messages do
   begin
     Oldest := Msg.ID;
-    Bubble := Panel(Area.ScrollArea,0,Y,1,1,White);
+    Bubble := TBarevBubble.Create(Dynamic);
+    Area.ScrollArea.InsertFront(Bubble);
+    if Msg.Thumbnail = '' then
+    begin
+      Bubble.Body := Msg.Body;
+      Bubble.OnPress := @BeginHold;
+    end;
     Body := TextAt(Bubble,12,29,16,Msg.Body,Ink);
     Body.MaxWidth := W*0.79-24;
     Stamp := FormatDateTime('dd mmm  hh:nn', UnixToDateTime(Msg.Stamp, False));
@@ -1135,7 +1540,7 @@ begin
         begin
           TextAt(Self,20,H-44,24,'Barev',White);
           TextAt(Self,20,H-119,23,'Create your identity',Ink);
-          TextAt(Self,20,H-169,15,'Start Yggdrasil, then choose a nickname for this device.',Muted).MaxWidth := W-40;
+          TextAt(Self,20,H-169,15,'Yggdrasil runs separately. Start it, then choose a nickname for this device.',Muted).MaxWidth := W-40;
           Input(0,20,H-233,W-40,'Nickname');
           Input(1,20,H-294,W-133,'Yggdrasil IPv6');
           Button(Self,W-105,H-294,85,44,'Detect',Ord(acDetect));
@@ -1147,8 +1552,10 @@ begin
           Button(Self,W-98,H-54,92,44,'Scan QR',Ord(acScan));
           TextAt(Self,20,H-125,15,'Use the public key from your contact’s Barev identity, or scan their contact QR code.',Muted).MaxWidth := W-40;
           TextAt(Self,20,H-178,13,'Barev address',Teal);
-          Input(0,20,H-233,W-40,'nickname@IPv6');
-          Input(1,20,H-294,W-40,'Ed25519 public key');
+          Input(0,20,H-233,W-122,'nickname@IPv6');
+          Button(Self,W-94,H-237,74,44,'Paste',Ord(acPasteAddress));
+          Input(1,20,H-294,W-122,'Ed25519 public key');
+          Button(Self,W-94,H-298,74,44,'Paste',Ord(acPasteKey));
           Button(Self,20,H-429,W-40,48,'Compare fingerprints',Ord(acCompare));
           if Editing then
             Button(Self,20,H-490,W-40,44,'Remove contact',Ord(acRemove),True);
@@ -1253,8 +1660,23 @@ begin
     pgPicture:
       begin
         TextAt(Self,85,H-42,20,'Image',White);
-        Size := Min(W-16,H-80);
-        ShowPicture(Self,ViewedImage,(W-Size)/2,(H-64-Size)/2,Size);
+        {$ifdef android}S := 'Save to gallery';{$else}S := 'Save image…';{$endif}
+        Button(Self,W-159,H-54,153,44,S,Ord(acSavePicture));
+        Size := Min(W-16,H-176);
+        ShowPicture(Self,ViewedImage,(W-Size)/2,(H+32-Size)/2,Size);
+      end;
+    pgPreview:
+      begin
+        if PickerPeer = '' then S := 'Avatar preview'
+        else S := 'Send to ' + ShortText(Nick(PickerPeer),Trunc((W-190)/12));
+        TextAt(Self,85,H-42,20,S,White);
+        Button(Self,16,32,W/2-22,44,'Cancel',Ord(acCancelPicture),True);
+        Size := Min(W-16,H-220);
+        if ShowPicture(Self,PendingImage,(W-Size)/2,(H+76-Size)/2,Size) then
+        begin
+          if PickerPeer = '' then S := 'Use avatar' else S := 'Send';
+          Button(Self,W/2+6,32,W/2-22,44,S,Ord(acSendPicture));
+        end else TextAt(Self,20,H/2,16,'Could not preview this image',Warning);
       end;
   end;
 end;
@@ -1264,6 +1686,13 @@ var
   ErrorText: string;
 begin
   Dirty := False;
+  if HoldTarget <> ChatEdit then HoldTarget := nil;
+  if MenuTarget <> ChatEdit then MenuTarget := nil;
+  EditMenu := nil;
+  {$ifdef android}
+  if (PasteTarget <> ChatEdit) and (PasteTarget <> BackupEdit) then PasteTarget := nil;
+  {$endif}
+  Area := nil;
   FreeAndNil(Dynamic);
   FillChar(Edits, SizeOf(Edits), 0);
   if ChatEdit <> nil then ChatEdit.Exists := Page = pgChat;
@@ -1274,6 +1703,14 @@ begin
   Panel(Self,0,0,W,H,Paper);
   {$ifdef android}H := H - 31;{$endif}
   Panel(Self,0,H-64,W,Container.UnscaledHeight-H+64,Teal);
+  ContentTop := H-64;
+  if YggdrasilOffline and (Page in [pgContacts,pgChat]) then
+  begin
+    ContentTop := ContentTop-50;
+    Panel(Self,0,ContentTop,W,50,White);
+    TextAt(Self,16,ContentTop+27,15,'Offline · No Yggdrasil address',Warning);
+    TextAt(Self,16,ContentTop+8,14,'Start the separate Yggdrasil app to connect.',Ink);
+  end;
   if not (Page in [pgSetup,pgContacts,pgError]) then
     Button(Self,4,H-54,72,44,'‹ Back',Ord(acBack));
   ErrorText := Notice;
@@ -1298,7 +1735,9 @@ begin
     if Session <> nil then Session.Release;
   end;
   if ErrorText <> '' then
-    TextAt(Self,18,74,14,ErrorText,Warning).MaxWidth := W-36;
+    if Page = pgPreview then TextAt(Self,18,90,14,ErrorText,Warning).MaxWidth := W-36
+    else TextAt(Self,18,74,14,ErrorText,Warning).MaxWidth := W-36;
+  if MenuTarget <> nil then ShowEditMenu(MenuTarget);
 end;
 
 procedure TChatView.Resize;
@@ -1324,8 +1763,15 @@ begin
 end;
 
 procedure TChatView.Update(const SecondsPassed: Single; var HandleInput: Boolean);
+var
+  PreviousScroll: Single;
 begin
   inherited;
+  UpdateHold;
+  PreviousScroll := -1;
+  if (Page in [pgContacts,pgChat]) and
+    ((LastYggdrasilCheck = 0) or (GetTickCount64 - LastYggdrasilCheck >= 5000)) then Detect;
+  if (Page = pgChat) and (ChatEdit.Text <> Fields[3]) then SaveFields;
   if (not Dirty) and (Session <> nil) and (Page in [pgContacts,pgChat]) then
   begin
     Session.Acquire;
@@ -1335,8 +1781,12 @@ begin
         LastDraft := ChatEdit.Text;
         Session.Typing(Peer,LastDraft <> '');
       end;
-      if Revision <> Session.Revision then
+      { Presence changes can arrive during a drag or a long press. }
+      if (Revision <> Session.Revision) and
+        not (TCastleMouseButton.buttonLeft in Container.MousePressed) then
       begin
+        if (Area <> nil) and (Area.Scroll < Area.ScrollMax-1) then
+          PreviousScroll := Area.Scroll;
         SaveFields;
         Dirty := True;
       end;
@@ -1344,14 +1794,20 @@ begin
       Session.Release;
     end;
   end;
-  if Dirty then Rebuild;
+  if (Page = pgChat) and not Dirty and (ChatEdit.Height <> ChatEdit.WrappedHeight) then
+    Dirty := True;
+  if Dirty then
+  begin
+    Rebuild;
+    if (PreviousScroll >= 0) and (Area <> nil) then Area.Scroll := PreviousScroll;
+  end;
 end;
 
 function TChatView.Press(const Event: TInputPressRelease): Boolean;
 begin
   if Event.IsKey(keyEscape) and
     (Page in [pgChat,pgIdentity,pgAdd,pgScan,pgVerify,pgRemove,pgPicture,
-      pgBackup,pgRestore,pgQR]) then
+      pgBackup,pgRestore,pgQR,pgPreview]) then
   begin
     Act(Ord(acBack));
     Exit(True);

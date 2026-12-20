@@ -1,13 +1,17 @@
 package io.castleengine;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
 import android.provider.MediaStore;
 import android.view.View;
 import android.widget.Toast;
@@ -19,6 +23,7 @@ import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
 import java.net.SocketException;
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -38,6 +43,8 @@ public final class ServiceBarev extends ServiceAbstract {
     private static final int REQUEST_CAPTURE_QR = 4738;
     private File exportSource;
     private File qrCameraFile;
+    private File pictureSource;
+    private String pictureName, pictureMime;
     private int exportRequestCode;
     public ServiceBarev(MainActivity activity) { super(activity); }
     @Override public String getName() { return "barev_mobile"; }
@@ -67,7 +74,7 @@ public final class ServiceBarev extends ServiceAbstract {
         try {
             for (NetworkInterface nic : Collections.list(NetworkInterface.getNetworkInterfaces())) {
                 for (InetAddress ip : Collections.list(nic.getInetAddresses())) {
-                    if (ip instanceof Inet6Address && ip.getAddress()[0] == 2)
+                    if (ip instanceof Inet6Address && (ip.getAddress()[0] & 0xfe) == 2)
                         return ip.getHostAddress().split("%")[0];
                 }
             }
@@ -89,6 +96,24 @@ public final class ServiceBarev extends ServiceAbstract {
         return output.toByteArray();
     }
 
+    private void pasteText(String request) {
+        CharSequence text = null;
+        try {
+            ClipData clip = getActivity().getSystemService(ClipboardManager.class).getPrimaryClip();
+            if (clip != null && clip.getItemCount() > 0) text = clip.getItemAt(0).getText();
+        } catch (SecurityException denied) {
+            Toast.makeText(getActivity(), "Clipboard access denied", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (text != null && text.length() > 4096) {
+            Toast.makeText(getActivity(), "Text is too long to paste", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        // Keep clipboard text out of the delimiter-separated command string.
+        messageSend(new String[]{"barev-paste-result", request},
+                text == null ? null : text.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
     private void sendQRImage(byte[] data) {
         getActivity().runOnUiThread(() -> messageSend(new String[]{"barev-qr-image"}, data));
     }
@@ -106,11 +131,94 @@ public final class ServiceBarev extends ServiceAbstract {
         new File(profile, "backup-export.barev.tmp").delete();
         new File(profile, "identity-qr.png").delete();
         new File(profile, "identity-qr.png.tmp").delete();
+        new File(profile, "picture-export.png").delete();
+        new File(profile, "picture-export.jpg").delete();
+    }
+
+    private void savePicture(String name, File source, String mime) {
+        String extension = mime.equals("image/png") ? ".png" : ".jpg";
+        if (!(mime.equals("image/png") || mime.equals("image/jpeg")) ||
+                !new File(getActivity().getFilesDir(), "profile/picture-export" + extension).equals(source) ||
+                !source.isFile() || !name.equals(new File(name).getName()) || !name.endsWith(extension)) {
+            messageSend(new String[]{"barev-picture-save", "error"});
+            return;
+        }
+        pictureSource = source;
+        pictureName = name;
+        pictureMime = mime;
+        if (Build.VERSION.SDK_INT < 29)
+            getActivity().requestPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+        else
+            writePicture();
+    }
+
+    @Override public void onPermissionResult(String permission, boolean granted) {
+        if (!Manifest.permission.WRITE_EXTERNAL_STORAGE.equals(permission) || pictureSource == null) return;
+        if (granted) {
+            writePicture();
+        } else {
+            pictureSource.delete();
+            pictureSource = null;
+            messageSend(new String[]{"barev-picture-save", "cancelled"});
+        }
+    }
+
+    private void writePicture() {
+        File source = pictureSource;
+        String name = pictureName;
+        String mime = pictureMime;
+        pictureSource = null;
+        ContentResolver resolver = getActivity().getContentResolver();
+        new Thread(() -> {
+            Uri uri = null;
+            String result = "error";
+            try {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Images.Media.DISPLAY_NAME, name);
+                values.put(MediaStore.Images.Media.MIME_TYPE, mime);
+                if (Build.VERSION.SDK_INT >= 29) {
+                    values.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Barev");
+                    values.put(MediaStore.Images.Media.IS_PENDING, 1);
+                } else {
+                    File directory = new File(Environment.getExternalStoragePublicDirectory(
+                            Environment.DIRECTORY_PICTURES), "Barev");
+                    if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException();
+                    File target = new File(directory, name);
+                    if (target.exists()) throw new IOException();
+                    values.put(MediaStore.Images.Media.DATA, target.getAbsolutePath());
+                }
+                uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+                if (uri == null) throw new IOException();
+                try (InputStream input = new FileInputStream(source);
+                     OutputStream output = resolver.openOutputStream(uri)) {
+                    if (output == null) throw new IOException();
+                    byte[] buffer = new byte[32768];
+                    int count;
+                    while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
+                }
+                if (Build.VERSION.SDK_INT >= 29) {
+                    values.clear();
+                    values.put(MediaStore.Images.Media.IS_PENDING, 0);
+                    if (resolver.update(uri, values, null, null) != 1) throw new IOException();
+                }
+                result = "saved";
+            } catch (IOException | RuntimeException error) {
+                if (uri != null) {
+                    try { resolver.delete(uri, null, null); } catch (RuntimeException ignored) { }
+                }
+            } finally {
+                source.delete();
+                messageSendFromThread(new String[]{"barev-picture-save", result});
+            }
+        }).start();
     }
 
     @Override public boolean messageReceived(String[] p) {
         Activity activity = getActivity();
         switch (p[0]) {
+            case "barev-save-picture":
+                savePicture(p[1], new File(p[2]), p[3]);
+                return true;
             case "barev-save":
                 if (p.length != 3) return true;
                 File source = new File(p[2]);
@@ -200,7 +308,13 @@ public final class ServiceBarev extends ServiceAbstract {
                 }
                 return true;
             case "barev-address":
-                messageSend(new String[]{"barev-host", address()});
+                messageSend(new String[]{"barev-host", address(), p[1]});
+                return true;
+            case "barev-paste":
+                pasteText(p[1]);
+                return true;
+            case "barev-paste-error":
+                Toast.makeText(activity, p[1], Toast.LENGTH_SHORT).show();
                 return true;
             case "barev-copy":
                 activity.getSystemService(ClipboardManager.class)
@@ -340,17 +454,8 @@ public final class ServiceBarev extends ServiceAbstract {
         if (requestCode != REQUEST_PICK_PICTURE || resultCode != Activity.RESULT_OK ||
                 intent == null || intent.getData() == null) return;
         new Thread(() -> {
-            try (InputStream input = getActivity().getContentResolver().openInputStream(intent.getData());
-                 ByteArrayOutputStream output = new ByteArrayOutputStream()) {
-                if (input == null) throw new IOException();
-                byte[] buffer = new byte[16384];
-                int count;
-                while ((count = input.read(buffer)) != -1) {
-                    if (output.size() + count > 16 * 1024 * 1024) throw new IOException();
-                    output.write(buffer, 0, count);
-                }
-                byte[] data = output.toByteArray();
-                getActivity().runOnUiThread(() -> messageSend(new String[]{"barev-picture"}, data));
+            try {
+                messageSendFromThread(new String[]{"barev-picture"}, readImage(intent.getData()));
             } catch (IOException | RuntimeException error) {
                 messageSendFromThread(new String[]{"barev-picture"});
             }

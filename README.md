@@ -12,8 +12,9 @@ check the local IPv6 address and select a free TCP port (default `1337`).
 1. Open **My ID** and share the address, port and Ed25519 public key. The
    **QR code** button displays the same identity as a versioned contact code;
    it can be saved as PNG or copied as text.
-2. Choose **+ Contact** and enter the other person's details, or select
-   **Scan QR** and choose a PNG/JPEG image containing their contact code.
+2. Choose **+ Contact**. Copy the address and tap **Paste** beside the
+   address field, then repeat for the public key. You can also enter the
+   details manually or choose **Scan QR** and select a PNG/JPEG contact code.
    Android can take a new photo or choose an existing image. Nickname case
    matters. Both numeric and `.barev.v6.alt` addresses work.
 3. Compare the displayed SHA-256 fingerprint with the other person's
@@ -27,12 +28,23 @@ check the local IPv6 address and select a free TCP port (default `1337`).
    connection is available and the encrypted writer accepts the data.
    This is not a delivery receipt. An interrupted write may be retried.
 
-Choose **Image** in a chat to send a static PNG or JPEG up to 16 MiB,
-8192 pixels per side and 16 megapixels. Images up to 64 KiB use XHTML-IM
+The message field wraps as you type. Long-press it and choose **Copy** to
+copy the whole draft or **Paste** to append clipboard text. In contact
+fields, **Paste** replaces the field contents. Long-press a text bubble
+to copy that message.
+
+If Barev shows **Offline · No Yggdrasil address**, start Yggdrasil and
+connect its VPN on Android. Barev checks again automatically.
+
+Choose **Image** in a chat, review the preview and tap **Send** or **Cancel**.
+Barev accepts static PNG and JPEG files up to 16 MiB, 8192 pixels per side
+and 16 megapixels. Images up to 64 KiB use XHTML-IM
 and Bits of Binary (BoB). Larger images use an SI offer and acknowledged
 4 KiB In-Band Bytestreams (IBB) blocks. For incoming offers above 256 KiB,
 open the chat to accept or decline. Originals and thumbnails stay in the
-private conversation history. Use **My ID → Choose avatar** to select a
+private conversation history. Open an image and tap **Save to gallery** on
+Android to copy the original to `Pictures/Barev`, or choose **Save image…**
+on Linux to select a destination. Use **My ID → Choose avatar** to select a
 profile picture. Verified contacts fetch it by vCard when its hash changes.
 
 Pidgin’s **Send File** uses a separate direct transfer (SI and XEP-0065
@@ -174,7 +186,7 @@ outside the repository. By default, `build/android-play.sh` reads them from
 different private key location.
 
 ```sh
-bash build/android-play.sh build/android 0.2 2
+bash build/android-play.sh build/android 0.3 3
 ```
 
 The version and version code must match `app/CastleEngineManifest.xml`. The

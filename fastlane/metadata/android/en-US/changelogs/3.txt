@@ -1,0 +1,1 @@
+Messages wrap as you type. Long-press the input to copy or paste, or a message to copy it. Paste buttons make it easier to add a contact’s address and public key. Preview images before sending, and save received images to your gallery. Barev now shows an offline hint when it cannot find a local Yggdrasil address.
