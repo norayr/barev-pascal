@@ -99,8 +99,12 @@ type
     LastYggdrasilCheck: QWord;
     {$ifdef android}SavingPicture: Boolean;{$endif}
     W, H, ContentTop: Single;
-    LastPixelsWidth: Cardinal;
-    AndroidScale, KeyboardInset: Single;
+    {$ifdef android}
+    LastPixelsWidth, FullPixelsHeight: Cardinal;
+    KeyboardPixels: Integer;
+    procedure SafeBorderChanged(Sender: TObject);
+    procedure ApplySafeArea;
+    {$endif}
     procedure Switch(ToPage: TPage);
     procedure Connect;
     procedure Incoming(Sender: TObject);
@@ -632,7 +636,10 @@ begin
   BackupEdit.PasswordChar := '*';
   BackupEdit.KeepInFront := True;
   BackupEdit.Exists := False;
-  {$ifdef android}Messaging.OnReceive.Add(@Received);{$endif}
+  {$ifdef android}
+  Container.OnSafeBorderChanged := @SafeBorderChanged;
+  Messaging.OnReceive.Add(@Received);
+  {$endif}
   try
     Profile := UriToFilenameSafe('castle-config:/profile');
     {$ifndef android}
@@ -661,7 +668,10 @@ end;
 
 procedure TChatView.Stop;
 begin
-  {$ifdef android}Messaging.OnReceive.Remove(@Received);{$endif}
+  {$ifdef android}
+  Container.OnSafeBorderChanged := nil;
+  Messaging.OnReceive.Remove(@Received);
+  {$endif}
   BackupPassword := '';
   if Profile <> '' then
   begin
@@ -899,7 +909,7 @@ end;
 function TChatView.Received(const Parts: TCastleStringList; const Data: TMemoryStream): Boolean;
 var
   Bytes: string;
-  Inset: Single;
+  Inset: Integer;
 begin
   if Parts.Count = 0 then Exit(False);
   Result := True;
@@ -990,10 +1000,9 @@ begin
   end else if Parts[0] = 'keyboard-inset' then
   begin
     Inset := 0;
-    if (Parts.Count > 1) and (Container.UIScale > 0) then
-      Inset := StrToIntDef(Parts[1], 0) / Container.UIScale;
-    if KeyboardInset = Inset then Exit;
-    KeyboardInset := Inset;
+    if Parts.Count > 1 then Inset := StrToIntDef(Parts[1], 0);
+    if KeyboardPixels = Inset then Exit;
+    KeyboardPixels := Inset;
     if Page <> pgChat then Exit;
   end else if Parts[0] = 'barev-host' then
   begin
@@ -1425,10 +1434,10 @@ begin
   TextAt(Self,84,H-51,13,Session.Status(Peer),Mint);
   Button(Self,W-82,H-54,76,44,'Key',Ord(acEdit));
   ShowPicture(Self,Session.AvatarPreview(Peer),W-133,H-55,44);
-  {$ifdef android}
-  InputY := 32+KeyboardInset;
-  {$else}
   InputY := 12;
+  {$ifdef android}
+  { Both insets start at the screen edge. The view already reserves the bottom border. }
+  InputY := InputY + Max(0, KeyboardPixels/Container.UIScale - Border.Bottom);
   {$endif}
   Button(Self,8,InputY,60,42,'Image',Ord(acPicture),True);
   ChatInput(74,InputY,W-168);
@@ -1681,10 +1690,37 @@ begin
   end;
 end;
 
+{$ifdef android}
+procedure TChatView.SafeBorderChanged(Sender: TObject);
+var
+  Safe: TBorder;
+begin
+  if Dirty then Exit;
+  Safe := Container.SafeBorder;
+  if (Safe.Top = Border.Top) and (Safe.Bottom = Border.Bottom) and
+    (Safe.Left = Border.Left) and (Safe.Right = Border.Right) then Exit;
+  SaveFields;
+  Dirty := True;
+end;
+
+procedure TChatView.ApplySafeArea;
+var
+  Safe: TBorder;
+  Scale: Single;
+begin
+  Safe := Container.SafeBorder;
+  Scale := Min((Container.PixelsWidth - Round(Safe.TotalWidth*Container.UIScale))/390,
+    (FullPixelsHeight - Round(Safe.TotalHeight*Container.UIScale))/640);
+  if Scale > 0 then Container.UIExplicitScale := Scale;
+  Border.Assign(Container.SafeBorder);
+end;
+{$endif}
+
 procedure TChatView.Rebuild;
 var
   ErrorText: string;
 begin
+  {$ifdef android}ApplySafeArea;{$endif}
   Dirty := False;
   if HoldTarget <> ChatEdit then HoldTarget := nil;
   if MenuTarget <> ChatEdit then MenuTarget := nil;
@@ -1698,11 +1734,10 @@ begin
   if ChatEdit <> nil then ChatEdit.Exists := Page = pgChat;
   if BackupEdit <> nil then BackupEdit.Exists := Page in [pgBackup, pgRestore];
   Dynamic := TComponent.Create(nil);
-  W := Container.UnscaledWidth;
-  H := Container.UnscaledHeight;
-  Panel(Self,0,0,W,H,Paper);
-  {$ifdef android}H := H - 31;{$endif}
-  Panel(Self,0,H-64,W,Container.UnscaledHeight-H+64,Teal);
+  W := Container.UnscaledWidth - Border.TotalWidth;
+  H := Container.UnscaledHeight - Border.TotalHeight;
+  Panel(Self,-Border.Left,-Border.Bottom,Container.UnscaledWidth,Container.UnscaledHeight,Paper);
+  Panel(Self,-Border.Left,H-64,Container.UnscaledWidth,Border.Top+64,Teal);
   ContentTop := H-64;
   if YggdrasilOffline and (Page in [pgContacts,pgChat]) then
   begin
@@ -1741,8 +1776,6 @@ begin
 end;
 
 procedure TChatView.Resize;
-var
-  Scale: Single;
 begin
   inherited;
   if (Container.PixelsWidth = 0) or (Container.PixelsHeight = 0) then Exit;
@@ -1751,13 +1784,11 @@ begin
   if LastPixelsWidth <> Container.PixelsWidth then
   begin
     LastPixelsWidth := Container.PixelsWidth;
-    AndroidScale := Min(Container.PixelsWidth/390, Container.PixelsHeight/655);
+    FullPixelsHeight := Container.PixelsHeight;
   end;
-  Scale := AndroidScale;
   {$else}
-  Scale := Min(1.0, Min(Container.PixelsWidth/355, Container.PixelsHeight/570));
+  Container.UIExplicitScale := Min(1.0, Min(Container.PixelsWidth/355, Container.PixelsHeight/570));
   {$endif}
-  if Scale > 0 then Container.UIExplicitScale := Scale;
   if not Dirty then SaveFields;
   Dirty := True;
 end;

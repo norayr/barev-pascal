@@ -28,10 +28,11 @@ check the local IPv6 address and select a free TCP port (default `1337`).
    connection is available and the encrypted writer accepts the data.
    This is not a delivery receipt. An interrupted write may be retried.
 
-The message field wraps as you type. Long-press it and choose **Copy** to
-copy the whole draft or **Paste** to append clipboard text. In contact
-fields, **Paste** replaces the field contents. Long-press a text bubble
-to copy that message.
+The message field wraps as you type. On Android, the field and the **Image**
+and **Send** buttons stay above the navigation bar and keyboard.
+Long-press the field and choose **Copy** to copy the whole draft or **Paste**
+to append clipboard text. In contact fields, **Paste** replaces the field
+contents. Long-press a text bubble to copy that message.
 
 If Barev shows **Offline · No Yggdrasil address**, start Yggdrasil and
 connect its VPN on Android. Barev checks again automatically.
@@ -186,7 +187,7 @@ outside the repository. By default, `build/android-play.sh` reads them from
 different private key location.
 
 ```sh
-bash build/android-play.sh build/android 0.3 3
+bash build/android-play.sh build/android 0.4 4
 ```
 
 The version and version code must match `app/CastleEngineManifest.xml`. The

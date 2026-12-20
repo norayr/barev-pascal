@@ -1,0 +1,1 @@
+Keep the message field and Image and Send buttons above Android’s navigation buttons and keyboard, using the safe area reported by the device.

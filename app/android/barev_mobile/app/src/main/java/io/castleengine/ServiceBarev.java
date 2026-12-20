@@ -57,7 +57,9 @@ public final class ServiceBarev extends ServiceAbstract {
            keyboard must be reserved by the game UI instead of resizing the view. */
         View decor = getActivity().getWindow().getDecorView();
         ViewCompat.setOnApplyWindowInsetsListener(decor, (view, insets) -> {
-            Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
+            // Transient navigation buttons can overlay the app even in immersive mode.
+            Insets bars = insets.getInsetsIgnoringVisibility(
+                WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
             int keyboard = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom;
             messageSend(new String[]{"safe-borders",
                 Integer.toString(bars.top),
