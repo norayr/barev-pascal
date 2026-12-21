@@ -111,6 +111,10 @@ def exchange(root, voc, server):
             try:
                 message = wait_line(host, "MESSAGE ")
                 assert base64.b64decode(message.split()[1]) == b"hello from Pascal", message
+                if not voc:
+                    reply = wait_line(host, "MESSAGE ")
+                    assert base64.b64decode(reply.split()[1]) == (
+                        b"> hello from Pascal\n\nreply from Pascal"), reply
                 print("security", file=host.stdin, flush=True)
                 state = wait_line(host, "SECURITY ")
                 assert state == "SECURITY 3 SHA256:" + hashlib.sha256(public(bob)).hexdigest(), state

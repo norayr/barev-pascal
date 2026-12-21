@@ -12,10 +12,11 @@ interface
 uses
   Classes, SysUtils, Sockets, DateUtils,
   BarevTypes, BarevConfig, BarevAvatar, BarevChatStates, BarevXML, BarevNet, BarevFT,
-  BarevStream, BarevTLS;
+  BarevStream, BarevTLS, BarevReply;
 
 type
   TypingNotificationProc =  procedure(Buddy: TBarevBuddy; IsTyping: Boolean) of object;
+  TChatReceivedEvent = procedure(Buddy: TBarevBuddy; const Packet: TBarevPacket) of object;
   { Main Barev client }
   TBarevClient = class
   private
@@ -41,6 +42,7 @@ type
     FOnBuddyStatus: TBuddyStatusEvent;
     FOnImageReceived, FOnAvatar: TMessageReceivedEvent;
     FOnMessageReceived: TMessageReceivedEvent;
+    FOnChatReceived: TChatReceivedEvent;
     FOnConnectionState: TConnectionStateEvent;
     FOnLog: TLogEvent;
 
@@ -105,6 +107,8 @@ type
     { Communication }
     function ConnectToBuddy(const BuddyJID: string): Boolean;
     function SendMessage(const BuddyJID, MessageText: string): Boolean;
+    function SendChatMessage(const BuddyJID, MessageText, WireID: string;
+      const Reply: TReplyReference): Boolean;
     function SendPresence(Status: TBuddyStatus = bsAvailable; const StatusMessage: string = ''): Boolean;
     function ResendPresence: Boolean;
     function SendPresenceToBuddy(const BuddyJID: string; Status: TBuddyStatus = bsAvailable; const StatusMessage: string = ''): Boolean;
@@ -126,6 +130,7 @@ type
     property OnImageReceived: TMessageReceivedEvent read FOnImageReceived write FOnImageReceived;
     property OnAvatar: TMessageReceivedEvent read FOnAvatar write FOnAvatar;
     property OnMessageReceived: TMessageReceivedEvent read FOnMessageReceived write FOnMessageReceived;
+    property OnChatReceived: TChatReceivedEvent read FOnChatReceived write FOnChatReceived;
     property OnConnectionState: TConnectionStateEvent read FOnConnectionState write FOnConnectionState;
     property OnLog: TLogEvent read FOnLog write FOnLog;
     property FileTransfer: TBarevFTManager read FFileTransfer;
@@ -658,6 +663,7 @@ begin
         begin
           if Conn.Stream.Authenticated then Conn.State := csAuthenticated
           else Conn.State := csOnline;
+          Conn.Stream.Images.SupportsReplies := Assigned(FOnChatReceived);
           SendPresenceToBuddy(Buddy.JID, FMyStatus, FMyStatusMessage);
           TriggerConnectionState(Buddy, Conn.State);
         end;
@@ -725,7 +731,11 @@ end;
 procedure TBarevClient.HandleMessage(Buddy: TBarevBuddy; const Packet: TBarevPacket);
 begin
   if Packet.Kind = 'error' then Exit;
-  if Packet.Body <> '' then TriggerMessageReceived(Buddy, Packet.Body);
+  if Packet.Body <> '' then
+  begin
+    if Assigned(FOnChatReceived) then FOnChatReceived(Buddy, Packet);
+    TriggerMessageReceived(Buddy, Packet.Body);
+  end;
   if FTypingNotificationsEnabled and Assigned(FOnTypingNotification) and
     ((Packet.ChatState <> '') or (Packet.Body <> '') or Packet.Handled) then
     FOnTypingNotification(Buddy, (Packet.ChatState = 'composing') and
@@ -1002,6 +1012,12 @@ begin
 end;
 
 function TBarevClient.SendMessage(const BuddyJID, MessageText: string): Boolean;
+begin
+  Result := SendChatMessage(BuddyJID, MessageText, '', Default(TReplyReference));
+end;
+
+function TBarevClient.SendChatMessage(const BuddyJID, MessageText, WireID: string;
+  const Reply: TReplyReference): Boolean;
 var
   Buddy: TBarevBuddy;
   MessageXML: string;
@@ -1021,7 +1037,7 @@ begin
     Exit;
   end;
 
-  MessageXML := BuildMessage(FMyJID, Buddy.JID, MessageText);
+  MessageXML := BuildChatMessage(FMyJID, Buddy.JID, MessageText, WireID, Reply);
   Result := SendToBuddy(Buddy, MessageXML);
 
   if Result then

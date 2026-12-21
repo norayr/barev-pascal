@@ -2,7 +2,8 @@ program StoreTest;
 
 {$mode objfpc}{$H+}
 
-uses UnicodeDUCET, FPWideString, SysUtils, SQLite3Conn, SQLDB, Barev, BarevStore, BarevTLS, BarevAddress;
+uses UnicodeDUCET, FPWideString, SysUtils, SQLite3Conn, SQLDB, Barev, BarevStore,
+  BarevTLS, BarevAddress, BarevReply;
 
 const
   Peer = 'Aram@200::2';
@@ -17,12 +18,13 @@ end;
 
 var
   Store: TBarevStore;
-  Directory, FileName, Local: string;
+  Directory, FileName, Local, Original, Author: string;
   M: TChatMessage;
   Items: THistory;
   Client: TBarevClient;
   DB: TSQLite3Connection;
   Rejected: Boolean;
+  Ref: TReplyReference;
 begin
   SetMultiByteConversionCodePage(CP_UTF8);
   Directory := GetTempFileName;
@@ -57,7 +59,20 @@ begin
     end;
     Items := Store.History(Peer);
     Require((Length(Items) = 3) and Items[0].Pending and (Items[2].Body = Body));
-    Require(Store.NextPending(Peer, M) and (M.Body = Body + StringOfChar('!', 500)));
+    Require(Items[2].WireID = '');
+    Require(Store.NextPending(Peer, M) and (M.Body = Body + StringOfChar('!', 500)) and
+      (M.WireID = Items[1].WireID) and ValidMessageID(M.WireID));
+    Ref := Default(TReplyReference);
+    Ref.ID := M.WireID;
+    Ref.Author := Store.JID;
+    Require(Store.ReplySource(Peer, Ref, Original, Author) and (Author = Store.JID));
+    Require(not Store.ReplySource('Other@200::3', Ref, Original, Author));
+    Ref.Author := Peer;
+    Require(not Store.ReplySource(Peer, Ref, Original, Author));
+    Rejected := False;
+    try Store.Enqueue(Peer, 'Cannot link a legacy message', Items[2].ID);
+    except on EBarevStore do Rejected := True; end;
+    Require(Rejected);
     Store.MarkWritten(M.ID);
     Require(Store.NextPending(Peer, M) and (M.Body = 'second'));
     Store.MarkWritten(M.ID);

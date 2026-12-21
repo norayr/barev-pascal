@@ -3,7 +3,8 @@ program StreamTest;
 {$mode objfpc}{$H+}
 
 uses
-  cthreads, SysUtils, Sockets, BarevTLS, BarevStream, BarevXML, BarevImages, BarevDirect, BarevNet;
+  cthreads, SysUtils, Sockets, BarevTLS, BarevStream, BarevXML, BarevImages, BarevDirect,
+  BarevNet, BarevReply;
 
 const
   Alice = 'alice@200::1';
@@ -113,6 +114,7 @@ var
   Seed, Peer: TBarevKey;
   P: TBarevPacket;
   EndAt: QWord;
+  Ref: TReplyReference;
 
   procedure WaitPacket(S: TBarevStream; E: TStreamEvent);
   var Event: TStreamEvent;
@@ -159,6 +161,26 @@ begin
       '<active xmlns="http://jabber.org/protocol/chatstates"/></message>',seMessage);
     Check((P.ChatState = 'active') and (P.Body = '') and not P.Handled,
       'active chat state');
+    B.Images.SupportsReplies := True;
+    Deliver('<iq type="get" id="disco1"><query xmlns="http://jabber.org/protocol/disco#info"/></iq>',seIQ);
+    Reply('result');
+    Check((Pos(ReplyNS,P.XML) > 0) and (Pos(FallbackNS,P.XML) > 0),'reply discovery');
+    Ref.ID := 'previous<&"id';
+    Ref.Author := Bob;
+    Ref.Preview := 'Բարեւ 😀 &'#10'line';
+    Deliver(BuildChatMessage(Alice,Bob,Greeting,'text-1',Ref),seMessage);
+    Check((P.WireID = 'text-1') and (P.Reply.ID = Ref.ID) and (P.Reply.Author = Bob) and
+      (P.ReplyBody = Greeting) and (P.Body = ReplyFallback(Ref.Preview) + Greeting),
+      'structured reply and legacy body');
+    Deliver('<message id="stanza"><body>plain</body><origin-id xmlns="'+StanzaIDNS+
+      '" id="origin"/><reply xmlns="'+ReplyNS+'" to="other@200::3" id="one"/>'+
+      '<fallback xmlns="'+FallbackNS+'" for="'+ReplyNS+'"><body start="0" end="2"/></fallback></message>',seMessage);
+    Check((P.WireID = 'origin') and (P.Reply.ID = '') and (P.ReplyBody = 'plain'),
+      'origin ID precedence and another conversation ignored');
+    Deliver('<message><body>plain</body><reply xmlns="'+ReplyNS+'" id="one"/>'+
+      '<fallback xmlns="'+FallbackNS+'" for="another-feature"><body start="0" end="2"/></fallback></message>',seMessage);
+    Check((P.Reply.ID = 'one') and (P.Reply.Author = '') and (P.ReplyBody = 'plain'),
+      'reply without author and unrelated fallback ignored');
     Deliver('<message><html xmlns="http://jabber.org/protocol/xhtml-im"><body xmlns="http://www.w3.org/1999/xhtml">'+
       '<img src="cid:'+CID+'"/></body></html></message>',seMessage);
     { The first request on a new stream is bi1. Place the forged result ahead
@@ -217,6 +239,7 @@ var
   Deadline: QWord;
   Dial: TLoopbackDial;
   Name, Path, Problem: string;
+  Ref: TReplyReference;
 begin
   Count := 0;
   Dial := TLoopbackDial.Create;
@@ -234,7 +257,16 @@ begin
             Check(Stream.Authenticated, 'missing pinned authentication');
             if ParamCount = 5 then Stream.EnableDirect(@Dial.Connect);
             Check(Stream.Queue(BuildPresence(Alice)), 'presence');
-            Check(Stream.Queue(BuildMessage(Bob, Alice, 'hello from Pascal')), 'message');
+            Check(Stream.Queue(BuildChatMessage(Bob, Alice, 'hello from Pascal',
+              'hello-id', Default(TReplyReference))), 'message');
+            if ParamCount = 4 then
+            begin
+              Ref.ID := 'hello-id';
+              Ref.Author := Bob;
+              Ref.Preview := 'hello from Pascal';
+              Check(Stream.Queue(BuildChatMessage(Bob,Alice,'reply from Pascal','reply-id',Ref)),
+                'reply for a client without reply support');
+            end;
           end;
         seMessage:
           begin

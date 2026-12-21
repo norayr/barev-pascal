@@ -10,7 +10,7 @@ unit BarevXML;
 interface
 
 uses
-  Classes, SysUtils, BarevTypes;
+  Classes, SysUtils, BarevTypes, BarevReply;
 
 type
   { Simple XML node representation }
@@ -48,6 +48,8 @@ function BuildOfflinePresence(const ToJID: string = ''): string;
 
 { Message functions }
 function BuildMessage(const FromJID, ToJID, Body: string): string;
+function BuildChatMessage(const FromJID, ToJID, Body, WireID: string;
+  const Reply: TReplyReference): string;
 
 { Ping/Pong functions }
 function BuildPing(const FromJID, ToJID, PingID: string): string;
@@ -231,9 +233,16 @@ end;
 { Message functions }
 
 function BuildMessage(const FromJID, ToJID, Body: string): string;
+begin
+  Result := BuildChatMessage(FromJID, ToJID, Body, '', Default(TReplyReference));
+end;
+
+function BuildChatMessage(const FromJID, ToJID, Body, WireID: string;
+  const Reply: TReplyReference): string;
 var
   Builder: TXMLBuilder;
   Attrs: TXMLAttributeArray;
+  Prefix: string;
 begin
   Builder := TXMLBuilder.Create;
   try
@@ -241,9 +250,34 @@ begin
     Attrs[0] := MakeAttribute('to', ToJID);
     Attrs[1] := MakeAttribute('from', FromJID);
     Attrs[2] := MakeAttribute('type', 'chat');
-    
+    if WireID <> '' then
+    begin
+      SetLength(Attrs, 4);
+      Attrs[3] := MakeAttribute('id', WireID);
+    end;
     Builder.StartElement('message', Attrs);
-    Builder.AddElement('body', Body);
+    Prefix := '';
+    if Reply.ID <> '' then Prefix := ReplyFallback(Reply.Preview);
+    Builder.AddElement('body', Prefix + Body);
+    if Reply.ID <> '' then
+    begin
+      SetLength(Attrs, 3);
+      Attrs[0] := MakeAttribute('xmlns', ReplyNS);
+      Attrs[1] := MakeAttribute('id', Reply.ID);
+      Attrs[2] := MakeAttribute('to', Reply.Author);
+      Builder.AddEmptyElement('reply', Attrs);
+      if Prefix <> '' then
+      begin
+        SetLength(Attrs, 2);
+        Attrs[0] := MakeAttribute('xmlns', FallbackNS);
+        Attrs[1] := MakeAttribute('for', ReplyNS);
+        Builder.StartElement('fallback', Attrs);
+        Attrs[0] := MakeAttribute('start', '0');
+        Attrs[1] := MakeAttribute('end', IntToStr(CodePointCount(Prefix)));
+        Builder.AddEmptyElement('body', Attrs);
+        Builder.EndElement('fallback');
+      end;
+    end;
     Builder.EndElement('message');
     
     Result := Builder.ToString;

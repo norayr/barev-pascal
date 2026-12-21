@@ -50,6 +50,7 @@ check:
 	$(FPC) $(TESTFLAGS) tests/tlstest.pas
 	$(FPC) $(TESTFLAGS) tests/streamtest.pas
 	$(FPC) $(TESTFLAGS) tests/storetest.pas
+	$(FPC) $(TESTFLAGS) tests/replytest.pas
 	$(FPC) $(TESTFLAGS) tests/backuptest.pas
 	$(TESTDIR)/contacttest
 	$(TESTDIR)/qrtest
@@ -57,6 +58,7 @@ check:
 	$(TESTDIR)/tlstest selftest
 	$(TESTDIR)/streamtest
 	$(TESTDIR)/storetest
+	$(TESTDIR)/replytest
 	$(TESTDIR)/backuptest
 
 check-interop: check

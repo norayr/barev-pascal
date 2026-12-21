@@ -7,6 +7,8 @@ uses CThreads, UnicodeDUCET, FPWideString, SysUtils, BarevTLS, BarevAddress,
 
 const
   Greeting = 'Բարեւ, Անի & Արամ!';
+  Answer = 'Բարեւ & <hello>!'#10'How are you?';
+  FollowUp = 'Very well!';
 
 var
   A, B: TBarevStore;
@@ -15,7 +17,8 @@ var
   Deadline: QWord;
   Got, Sent: Boolean;
   History: THistory;
-  Photo, SavedAvatar: string;
+  Photo, SavedAvatar, Original, Author, FirstWireID, ReplyWireID: string;
+  FirstID, ReplyID: Int64;
 
 procedure WithinDeadline;
 begin
@@ -42,6 +45,7 @@ begin
     A.Approve(B.JID, KeyHex(B.Key), '', B.Port);
     B.Approve(A.JID, KeyHex(A.Key), '', A.Port);
     A.Enqueue(B.JID, Greeting);
+    FirstWireID := A.History(B.JID)[0].WireID;
     FreeAndNil(A);
     A := TBarevStore.Create(DirA);
     Alice := TBarevSession.Create(A);
@@ -67,6 +71,45 @@ begin
       end;
       if GetTickCount64 > Deadline then raise Exception.Create('Session timeout');
     until Got and Sent;
+    Bob.Acquire;
+    try
+      if (FirstWireID = '') or (History[0].WireID <> FirstWireID) then
+        raise Exception.Create('Message ID did not survive reopen and delivery');
+      FirstID := History[0].ID;
+      Bob.Send(A.JID, Answer, FirstID);
+    finally Bob.Release; end;
+    repeat
+      Sleep(40);
+      WithinDeadline;
+      Alice.Acquire;
+      try
+        History := A.History(B.JID);
+        Got := (Length(History) = 2) and (History[0].Body = Answer) and not History[0].Outgoing;
+      finally Alice.Release; end;
+    until Got;
+    Alice.Acquire;
+    try
+      ReplyID := History[0].ID;
+      ReplyWireID := History[0].WireID;
+      if (ReplyWireID = '') or (History[0].Reply.ID <> FirstWireID) or
+        not A.ReplySource(B.JID, History[0].Reply, Original, Author) or
+        (Original <> Greeting) or (Author <> A.JID) then
+        raise Exception.Create('Missing original message for reply');
+      Alice.Send(B.JID, FollowUp, ReplyID);
+    finally Alice.Release; end;
+    repeat
+      Sleep(40);
+      WithinDeadline;
+      Bob.Acquire;
+      try
+        History := B.History(A.JID);
+        Got := (Length(History) = 3) and (History[0].Body = FollowUp);
+        if Got and ((History[0].Reply.ID <> ReplyWireID) or
+          not B.ReplySource(A.JID, History[0].Reply, Original, Author) or
+          (Original <> Answer) or (Author <> B.JID)) then
+          raise Exception.Create('A reply should only link to its immediate parent');
+      finally Bob.Release; end;
+    until Got;
     Alice.Acquire;
     try Alice.Typing(B.JID,True); finally Alice.Release; end;
     repeat
@@ -90,7 +133,7 @@ begin
       try
         History := B.History(A.JID);
         Got := (Bob.Status(A.JID) = 'Online') and (B.Avatar(A.JID) = SavedAvatar) and
-          (Length(History) = 2) and (PictureType(History[0].Thumbnail) = 'image/jpeg') and
+          (Length(History) = 4) and (PictureType(History[0].Thumbnail) = 'image/jpeg') and
           (B.ImageBytes(History[0].ID) = Photo);
       finally Bob.Release; end;
     until Got;
@@ -123,7 +166,7 @@ begin
     B := TBarevStore.Create(DirB);
     if (B.Avatar(A.JID) <> SavedAvatar) or (B.ImageBytes(History[0].ID) <> Photo) then
       raise Exception.Create('Lost media on reopening profile');
-    WriteLn('Pinned chat, typing, presence, avatar and persisted image: OK');
+    WriteLn('Pinned chat, reply, typing, presence, avatar and persisted image: OK');
   finally
     Alice.Free;
     Bob.Free;

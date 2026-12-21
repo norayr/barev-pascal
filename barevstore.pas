@@ -4,7 +4,7 @@ unit BarevStore;
 
 interface
 
-uses SysUtils, SQLite3Conn, SQLDB, BarevTLS, Barev;
+uses SysUtils, SQLite3Conn, SQLDB, BarevTLS, Barev, BarevReply;
 
 type
   EBarevStore = class(Exception);
@@ -17,7 +17,8 @@ type
   TContacts = array of TContact;
   TChatMessage = record
     ID, Stamp: Int64;
-    Body, Thumbnail, FilePath: string;
+    Body, Thumbnail, FilePath, WireID: string;
+    Reply: TReplyReference;
     Outgoing, Pending, Failed: Boolean;
   end;
   THistory = array of TChatMessage;
@@ -42,7 +43,9 @@ type
     procedure ReplaceWithImported(const StagingDirectory: string);
     function ReadPin(const JID: string): TBarevKey;
     procedure AddMessage(const Peer, Body: string; Outgoing: Boolean;
-      const Image: string = ''; const Thumbnail: string = ''; const FilePath: string = '');
+      const Image: string = ''; const Thumbnail: string = ''; const FilePath: string = '';
+      const WireID: string = ''; const ReplyTo: string = ''; const ReplyAuthor: string = '';
+      const ReplyPreview: string = '');
   public
     constructor Create(const Directory: string);
     destructor Destroy; override;
@@ -54,8 +57,9 @@ type
     function SavedKey(const Address: string): string;
     procedure Approve(const Address, Hex, Previous: string; Port: Integer);
     procedure Remove(const Address: string);
-    procedure Enqueue(const Peer, Body: string);
+    procedure Enqueue(const Peer, Body: string; ReplyTo: Int64 = 0);
     procedure Receive(const Peer, Body: string);
+    procedure ReceiveChat(const Peer, Body, WireID: string; const Reply: TReplyReference);
     procedure ReceiveFile(const Peer, Name, FilePath: string);
     property FileDir: string read FFileDir;
     procedure Picture(const Peer, Data: string; Outgoing: Boolean);
@@ -64,6 +68,8 @@ type
     function Avatar(const Peer: string): string;
     procedure MarkRead(const Peer: string);
     function History(const Peer: string; Before: Int64 = 0): THistory;
+    function ReplySource(const Peer: string; const Reply: TReplyReference;
+      out Body, Author: string): Boolean;
     function NextPending(const Peer: string; out Msg: TChatMessage): Boolean;
     procedure MarkWritten(ID: Int64; Failed: Boolean = False);
     property JID: string read FJID;
@@ -440,6 +446,9 @@ begin
     'thumb blob not null, failed integer not null default 0)');
   DB.ExecuteDirect('create table if not exists avatars (jid text primary key, original blob not null)');
   DB.ExecuteDirect('create table if not exists received_files (id integer primary key, token text not null)');
+  DB.ExecuteDirect('create table if not exists message_links (id integer primary key, '+
+    'wire_id text not null, reply_to text not null, reply_author text not null, reply_preview text not null)');
+  DB.ExecuteDirect('create index if not exists message_wire_id on message_links(wire_id) where wire_id<>''''');
   Tx.Commit;
   try
     LoadAccount(Seed);
@@ -866,7 +875,7 @@ begin
 end;
 
 procedure TBarevStore.AddMessage(const Peer, Body: string; Outgoing: Boolean;
-  const Image, Thumbnail, FilePath: string);
+  const Image, Thumbnail, FilePath, WireID, ReplyTo, ReplyAuthor, ReplyPreview: string);
 begin
   try
     Query('insert into messages(jid,stamp,body,outgoing,pending,unread) ' +
@@ -879,6 +888,15 @@ begin
     Q.ParamByName('unread').AsInteger := Ord(not Outgoing);
     Q.ExecSQL;
     Check(Q.RowsAffected = 1, 'Unknown contact');
+    if (WireID <> '') or (ReplyTo <> '') then
+    begin
+      Query('insert into message_links values(last_insert_rowid(),:wire,:reply,:author,:preview)');
+      Q.ParamByName('wire').AsUnicodeString := UTF8Decode(WireID);
+      Q.ParamByName('reply').AsUnicodeString := UTF8Decode(ReplyTo);
+      Q.ParamByName('author').AsUnicodeString := UTF8Decode(ReplyAuthor);
+      Q.ParamByName('preview').AsUnicodeString := UTF8Decode(ReplyPreview);
+      Q.ExecSQL;
+    end;
     if Image <> '' then
     begin
       Query('insert into pictures(id,original,thumb) values(last_insert_rowid(),:original,:thumb)');
@@ -962,19 +980,69 @@ begin
   end;
 end;
 
-procedure TBarevStore.Enqueue(const Peer, Body: string);
+procedure TBarevStore.Enqueue(const Peer, Body: string; ReplyTo: Int64);
 var
   C: Char;
+  G: TGUID;
+  Target, Author, Preview: string;
 begin
   Check((Trim(Body) <> '') and (Length(Body) <= 16384), 'Enter up to 16 KiB of text');
   for C in Body do
     Check(not (C in [#0..#8,#11,#12,#14..#31]), 'Invalid text character');
-  AddMessage(Peer, Body, True);
+  Target := '';
+  Author := '';
+  Preview := '';
+  if ReplyTo <> 0 then
+    try
+      Query('select l.wire_id,m.outgoing,m.body from messages m join message_links l on l.id=m.id '+
+        'where m.jid=:jid and m.id=:reply_id', Peer);
+      Q.ParamByName('reply_id').AsLargeInt := ReplyTo;
+      Q.Open;
+      Check(not Q.EOF, 'Original message unavailable');
+      Target := Q.Fields[0].AsString;
+      Check(ValidMessageID(Target), 'Original message has no reply ID');
+      if Q.Fields[1].AsBoolean then Author := FJID else Author := Peer;
+      Preview := ReplyExcerpt(Q.Fields[2].AsString);
+    finally
+      Finish;
+    end;
+  Check(CreateGUID(G) = 0, 'Cannot create a message ID');
+  AddMessage(Peer, Body, True, '', '', '', Copy(GUIDToString(G), 2, 36), Target, Author, Preview);
 end;
 
 procedure TBarevStore.Receive(const Peer, Body: string);
 begin
   AddMessage(Peer, Body, False);
+end;
+
+procedure TBarevStore.ReceiveChat(const Peer, Body, WireID: string; const Reply: TReplyReference);
+begin
+  AddMessage(Peer, Body, False, '', '', '', WireID, Reply.ID, Reply.Author);
+end;
+
+function TBarevStore.ReplySource(const Peer: string; const Reply: TReplyReference;
+  out Body, Author: string): Boolean;
+begin
+  Body := '';
+  Author := '';
+  if not ValidMessageID(Reply.ID) then Exit(False);
+  if (Reply.Author <> '') and (Reply.Author <> Peer) and (Reply.Author <> FJID) then Exit(False);
+  try
+    Query('select m.body,m.outgoing from messages m join message_links l on l.id=m.id '+
+      'where m.jid=:jid and l.wire_id<>'''' and l.wire_id=:wire '+
+      'and (:author=-1 or m.outgoing=:author) order by m.id limit 2', Peer);
+    Q.ParamByName('wire').AsUnicodeString := UTF8Decode(Reply.ID);
+    if Reply.Author = '' then Q.ParamByName('author').AsInteger := -1
+    else Q.ParamByName('author').AsInteger := Ord(Reply.Author = FJID);
+    Q.Open;
+    if Q.EOF then Exit(False);
+    Body := Q.Fields[0].AsString;
+    if Q.Fields[1].AsBoolean then Author := FJID else Author := Peer;
+    Q.Next;
+    Result := (Reply.Author <> '') or Q.EOF;
+  finally
+    Finish;
+  end;
 end;
 
 procedure TBarevStore.MarkRead(const Peer: string);
@@ -994,9 +1062,10 @@ var
 begin
   Result := nil;
   try
-    Query('select m.id,stamp,body,outgoing,pending,p.thumb,p.failed,f.token from messages m '+
+    Query('select m.id,stamp,body,outgoing,pending,p.thumb,p.failed,f.token,'+
+      'l.wire_id,l.reply_to,l.reply_author from messages m '+
       'left join pictures p on p.id=m.id left join received_files f on f.id=m.id '+
-      'where jid=:jid and m.id<:before order by m.id desc limit 40', Peer);
+      'left join message_links l on l.id=m.id where jid=:jid and m.id<:before order by m.id desc limit 40', Peer);
     if Before = 0 then Before := High(Int64);
     Q.ParamByName('before').AsLargeInt := Before;
     Q.Open;
@@ -1014,6 +1083,9 @@ begin
       if not Q.Fields[7].IsNull and (ExtractFileExt(Q.Fields[7].AsString) = '.file') and
         (ExtractFileName(Q.Fields[7].AsString) = Q.Fields[7].AsString) then
         Result[N].FilePath := IncludeTrailingPathDelimiter(FFileDir)+Q.Fields[7].AsString;
+      Result[N].WireID := Q.Fields[8].AsString;
+      Result[N].Reply.ID := Q.Fields[9].AsString;
+      Result[N].Reply.Author := Q.Fields[10].AsString;
       Q.Next;
     end;
   finally
@@ -1023,14 +1095,20 @@ end;
 
 function TBarevStore.NextPending(const Peer: string; out Msg: TChatMessage): Boolean;
 begin
+  Msg := Default(TChatMessage);
   try
-    Query('select id,body from messages where jid=:jid and pending=1 order by id limit 1', Peer);
+    Query('select m.id,m.body,l.wire_id,l.reply_to,l.reply_author,l.reply_preview from messages m '+
+      'left join message_links l on l.id=m.id where jid=:jid and pending=1 order by m.id limit 1', Peer);
     Q.Open;
     Result := not Q.EOF;
     if Result then
     begin
       Msg.ID := Q.Fields[0].AsLargeInt;
       Msg.Body := Q.Fields[1].AsString;
+      Msg.WireID := Q.Fields[2].AsString;
+      Msg.Reply.ID := Q.Fields[3].AsString;
+      Msg.Reply.Author := Q.Fields[4].AsString;
+      Msg.Reply.Preview := Q.Fields[5].AsString;
     end;
   finally
     Finish;

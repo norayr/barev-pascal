@@ -63,7 +63,7 @@ var
   Source, Target, Failed: TBarevStore;
   History: THistory;
   Rejected: Boolean;
-  LocalKey: string;
+  LocalKey, Original, Author: string;
 begin
   SourceDirectory := NewDirectory;
   TargetDirectory := NewDirectory;
@@ -80,6 +80,9 @@ begin
     LocalKey := KeyHex(Source.Key);
     Source.Approve(Peer, ContactKey, '', 49186);
     Source.Receive(Peer, 'Backup message');
+    Source.Enqueue(Peer, 'Original');
+    History := Source.History(Peer);
+    Source.Enqueue(Peer, 'Reply', History[0].ID);
     Check(fpMkDir(Source.FileDir, &700) = 0, 'Cannot create downloads directory');
     ReceivedFile := IncludeTrailingPathDelimiter(Source.FileDir) + 'sample.file';
     WriteFile(ReceivedFile, 'received file contents');
@@ -131,8 +134,10 @@ begin
       (KeyHex(Target.Contacts[0].Key) = ContactKey) and
       (Target.Contacts[0].Port = 49186), 'imported contact');
     History := Target.History(Peer);
-    Check((Length(History) = 2) and (History[0].Body = 'sample.file') and
+    Check((Length(History) = 4) and (History[0].Body = 'sample.file') and
       FileExists(History[0].FilePath), 'imported history and received file');
+    Check((History[1].Body = 'Reply') and Target.ReplySource(Peer, History[1].Reply, Original, Author)
+      and (Original = 'Original') and (Author = Target.JID), 'imported reply link');
     Check(ExtractFileName(History[0].FilePath) = 'sample.file',
       'imported received file path');
   finally

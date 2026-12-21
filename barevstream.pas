@@ -4,13 +4,15 @@ unit BarevStream;
 
 interface
 
-uses SysUtils, Sockets, BarevTLS, BarevImages, BarevDirect;
+uses SysUtils, Sockets, BarevTLS, BarevImages, BarevDirect, BarevReply;
 
 type
   TStreamEvent = (seWait, seReady, seMessage, sePresence, seIQ, seClosed);
   TBarevPacket = record
     XML, Body, PingID: string;
     Kind, ID, Show, Status, ChatState, Photo, AvatarMime, Avatar: string;
+    WireID, ReplyBody: string;
+    Reply: TReplyReference;
     HasPhoto, HasVCard, Handled: Boolean;
     Pictures: TImageList;
   end;
@@ -249,6 +251,46 @@ begin
   end;
 end;
 
+procedure ReadMessageLinks(Item: TDOMElement; const Local, Peer: string;
+  var Packet: TBarevPacket);
+var
+  Node, Range: TDOMElement;
+  Child: TDOMNode;
+  ID, Author: string;
+begin
+  Packet.ReplyBody := Packet.Body;
+  if (Packet.Body = '') or Packet.Handled or
+    not ((Packet.Kind = '') or (Packet.Kind = 'chat') or (Packet.Kind = 'normal')) then Exit;
+  Node := ChildOf(Item, StanzaIDNS, 'origin-id');
+  ID := Attr(Node, 'id');
+  if not ValidMessageID(ID) then ID := Packet.ID;
+  if ValidMessageID(ID) then Packet.WireID := ID;
+
+  Node := ChildOf(Item, ReplyNS, 'reply');
+  ID := Attr(Node, 'id');
+  if not ValidMessageID(ID) then Exit;
+  Author := Attr(Node, 'to');
+  if Author <> '' then
+  begin
+    Author := BarevJID(Author);
+    if (Author <> Local) and (Author <> Peer) then Exit;
+  end;
+  Packet.Reply.ID := ID;
+  Packet.Reply.Author := Author;
+  Child := Item.FirstChild;
+  while Child <> nil do
+  begin
+    if Element(Child, FallbackNS, 'fallback') and
+      (Attr(TDOMElement(Child), 'for') = ReplyNS) then
+    begin
+      Range := ChildOf(Child, FallbackNS, 'body');
+      Packet.ReplyBody := WithoutReplyFallback(Packet.Body, Attr(Range, 'start'), Attr(Range, 'end'));
+      Exit;
+    end;
+    Child := Child.NextSibling;
+  end;
+end;
+
 function TBarevStream.Receive(const XML: string; out Packet: TBarevPacket): TStreamEvent;
 var
   Parser: TDOMParser;
@@ -403,6 +445,7 @@ begin
             Node := Node.NextSibling;
           end;
           if Packet.Handled and (Packet.Body = '[Image]') then Packet.Body := '';
+          if Result = seMessage then ReadMessageLinks(Item, FLocal, FPeer, Packet);
         end;
     else
       Expect(False);

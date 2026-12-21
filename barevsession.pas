@@ -4,7 +4,7 @@ unit BarevSession;
 
 interface
 
-uses Classes, SysUtils, Barev, BarevTypes, BarevStore, BarevDirect;
+uses Classes, SysUtils, Barev, BarevTypes, BarevStore, BarevDirect, BarevStream;
 
 type
   TBarevSession = class(TThread)
@@ -26,6 +26,7 @@ type
     end;
     FOnIncoming: TNotifyEvent;
     procedure Received(Buddy: TBarevBuddy; const Body: string);
+    procedure ReceivedChat(Buddy: TBarevBuddy; const Packet: TBarevPacket);
     procedure ReceivedImage(Buddy: TBarevBuddy; const Data: string);
     procedure AvatarChanged(Buddy: TBarevBuddy; const Data: string);
     procedure Presence(Buddy: TBarevBuddy; OldStatus, NewStatus: TBuddyStatus);
@@ -41,7 +42,7 @@ type
     { Hold the session lock while reading status or using the store. }
     procedure Acquire;
     procedure Release;
-    procedure Send(const Peer, Body: string);
+    procedure Send(const Peer, Body: string; ReplyTo: Int64 = 0);
     procedure SendImage(const Peer, Data: string);
     procedure SetAvatar(const Data: string);
     procedure SetStatus(Status: TBuddyStatus; const Message: string = '');
@@ -96,6 +97,13 @@ end;
 procedure TBarevSession.Received(Buddy: TBarevBuddy; const Body: string);
 begin
   FStore.Receive(Buddy.JID, Body);
+  Inc(FRevision);
+  if Assigned(FOnIncoming) then FOnIncoming(Self);
+end;
+
+procedure TBarevSession.ReceivedChat(Buddy: TBarevBuddy; const Packet: TBarevPacket);
+begin
+  FStore.ReceiveChat(Buddy.JID, Packet.ReplyBody, Packet.WireID, Packet.Reply);
   Inc(FRevision);
   if Assigned(FOnIncoming) then FOnIncoming(Self);
 end;
@@ -294,11 +302,11 @@ begin
   Inc(FRevision);
 end;
 
-procedure TBarevSession.Send(const Peer, Body: string);
+procedure TBarevSession.Send(const Peer, Body: string; ReplyTo: Int64);
 var
   I: Integer;
 begin
-  FStore.Enqueue(Peer, Body);
+  FStore.Enqueue(Peer, Body, ReplyTo);
   Typing(Peer, False);
   Inc(FRevision);
   for I := 0 to High(Flights) do
@@ -404,7 +412,8 @@ begin
           FStore.MarkWritten(Msg.ID,True);
           Inc(FRevision);
         end;
-      end else if Client.SendMessage(Buddy.JID, Msg.Body) then Flights[I].ID := Msg.ID;
+      end else if Client.SendChatMessage(Buddy.JID, Msg.Body, Msg.WireID, Msg.Reply) then
+        Flights[I].ID := Msg.ID;
     end;
   end;
 end;
@@ -425,7 +434,7 @@ begin
           begin
             Client := FStore.NewClient;
             SetLength(Flights, Client.GetBuddyCount);
-            Client.OnMessageReceived := @Received;
+            Client.OnChatReceived := @ReceivedChat;
             Client.OnImageReceived := @ReceivedImage;
             Client.OnTypingNotification := @RemoteTyping;
             Client.OnBuddyStatus := @Presence;

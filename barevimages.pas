@@ -29,6 +29,7 @@ type
     Slot, Budget, Requests: Integer;
     Serial, Refill: QWord;
     FState: TImageState;
+    FSupportsReplies: Boolean;
     function NewID: string;
     function IQ(const Kind, ID, Child: string): Boolean;
     procedure Reject(const ID, Reason: string);
@@ -51,6 +52,7 @@ type
     property OfferedSize: Integer read GetOffer;
     property State: TImageState read FState;
     property Progress: Integer read GetProgress;
+    property SupportsReplies: Boolean read FSupportsReplies write FSupportsReplies;
   end;
 
 function ChildOf(Node: TDOMNode; const NS, Name: DOMString): TDOMElement;
@@ -61,7 +63,7 @@ function Selection(IsOffer: Boolean; const Method: string = 'http://jabber.org/p
 
 implementation
 
-uses Base64, BarevPictures, BarevXML;
+uses Base64, BarevPictures, BarevXML, BarevReply;
 
 const
   BoB = 'urn:xmpp:bob';
@@ -532,8 +534,11 @@ begin
   end;
   if (Kind = 'get') and (ChildOf(Item,Disco,'query') <> nil) then
   begin
+    Data := '';
+    if FSupportsReplies then
+      Data := '<feature var="'+ReplyNS+'"/><feature var="'+FallbackNS+'"/>';
     IQ('result',ID,'<query xmlns="'+Disco+'"><feature var="'+BoB+'"/><feature var="'+
-      IBB+'"/><feature var="'+SI+'"/><feature var="'+FileNS+'"/><feature var="'+HTMLIM+'"/></query>');
+      IBB+'"/><feature var="'+SI+'"/><feature var="'+FileNS+'"/><feature var="'+HTMLIM+'"/>'+Data+'</query>');
     Exit;
   end;
   if (Kind = 'result') or (Kind = 'error') then

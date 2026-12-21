@@ -1,0 +1,1 @@
+Long-press a message and choose Reply. Barev shows a separate preview of the message you’re replying to and keeps your draft intact. Copy copies only the message text. Older clients receive a short plain-text quote.

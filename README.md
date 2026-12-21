@@ -32,7 +32,15 @@ The message field wraps as you type. On Android, the field and the **Image**
 and **Send** buttons stay above the navigation bar and keyboard.
 Long-press the field and choose **Copy** to copy the whole draft or **Paste**
 to append clipboard text. In contact fields, **Paste** replaces the field
-contents. Long-press a text bubble to copy that message.
+contents. Long-press a text bubble and choose **Reply** to link to that
+message. A preview appears above the draft, with **×** to remove the link.
+Reply bubbles show a separate preview of the original when it is in
+your history. **Copy** copies only the message text. Older messages
+without a shared message ID can still be copied.
+
+Replies use [XEP-0461](https://xmpp.org/extensions/xep-0461.html) with a
+short [XEP-0428](https://xmpp.org/extensions/xep-0428.html) text fallback
+for clients that do not display reply links.
 
 If Barev shows **Offline · No Yggdrasil address**, start Yggdrasil and
 connect its VPN on Android. Barev checks again automatically.
@@ -187,7 +195,7 @@ outside the repository. By default, `build/android-play.sh` reads them from
 different private key location.
 
 ```sh
-bash build/android-play.sh build/android 0.4 4
+bash build/android-play.sh build/android 0.5 5
 ```
 
 The version and version code must match `app/CastleEngineManifest.xml`. The
@@ -554,7 +562,7 @@ The library automatically sends pings every 30 seconds and marks buddies offline
 
 ## Automated checks
 
-Run `make check` for contact, QR, backup, TLS, XML stream, profile and outbox tests.
+Run `make check` for contact, QR, backup, TLS, XML stream, profile, reply and outbox tests.
 The tests use local socket pairs and disposable identities. To test two
 workers on a machine with Yggdrasil, run `make check-session HOST=<IPv6>`
 using a local Yggdrasil address and free ports 49171 and 49172.

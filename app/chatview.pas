@@ -11,7 +11,7 @@ uses UnicodeDUCET, FPWideString, Classes, SysUtils, DateUtils, Math, CastleWindo
   CastleUnicode, CastleUriUtils, CastleGLUtils, CastleRenderContext,
   CastleInternalRichText, CastleRectangles, BarevNet, BarevAddress, BarevTypes,
   BarevTLS, BarevStore, BarevSession, BarevPictures, BarevDirect, BarevQR,
-  BarevQRCode, BarevQRDecode, CastleImages
+  BarevQRCode, BarevQRDecode, BarevReply, CastleImages
   {$ifdef android}, CastleMessaging, CastleStringUtils{$endif};
 
 const
@@ -25,6 +25,8 @@ const
   PictureAction = 1000000;
   SaveFileAction = PictureAction + 40;
   DraftLineSpacing = 3;
+  MenuItemWidth = 82;
+  MenuHeight = 44;
 
 type
   TBarevEdit = class(TCastleEdit)
@@ -54,6 +56,8 @@ type
   TBarevBubble = class(TCastleRectangleControl)
   public
     Body: string;
+    ReplyID: Int64;
+    Outgoing: Boolean;
   end;
 
   TPage = (pgSetup, pgContacts, pgIdentity, pgAdd, pgScan, pgVerify, pgRemove,
@@ -64,7 +68,8 @@ type
     acDND, acAccept, acDecline, acAcceptFile, acDeclineFile, acExportBackup,
     acRestoreBackup, acSaveBackup, acImportBackup, acShowQR, acSaveQR,
     acCopyQR, acScan, acScanCamera, acScanImage, acSendPicture, acCancelPicture,
-    acSavePicture, acCopyInput, acPasteInput, acPasteAddress, acPasteKey);
+    acSavePicture, acCopyInput, acPasteInput, acPasteAddress, acPasteKey,
+    acReply, acCopyMessage, acCancelReply);
   TChatView = class(TCastleView)
   private
     Store: TBarevStore;
@@ -85,8 +90,10 @@ type
     HoldStart: TVector2;
     HoldTime: QWord;
     EditMenu: TCastleRectangleControl;
-    MenuCopy, MenuPaste: TCastleButton;
+    MenuCopy, MenuPaste, MenuReply, MenuCopyMessage: TCastleButton;
     MenuTarget: TCastleEdit;
+    MenuBody, MenuAuthor, DraftReplyBody, DraftReplyAuthor: string;
+    MenuReplyID, DraftReplyID: Int64;
     {$ifdef android}
     PasteTarget: TCastleEdit;
     PasteRequest: QWord;
@@ -127,7 +134,14 @@ type
     procedure StyleEdit(E: TCastleEdit; const Hint: string; MaxLength: Cardinal);
     procedure SaveFields;
     procedure CopyText(const S: string);
+    procedure FocusCompose;
+    procedure ClearReply;
+    procedure ReplyTo;
+    function ReplyCaption(const Author, Body: string; Limit: Integer): string;
+    procedure FitReplyCaption(L: TCastleLabel; MaxWidth: Single);
+    procedure CreateEditMenu;
     procedure ShowEditMenu(E: TCastleEdit);
+    procedure ShowMessageMenu(Bubble: TBarevBubble; const Position: TVector2);
     procedure HideEditMenu;
     procedure EditChanged(Sender: TObject);
     procedure RequestPaste(E: TCastleEdit);
@@ -701,6 +715,9 @@ begin
   end;
   FreeAndNil(Session);
   FreeAndNil(Store);
+  EditMenu := nil;
+  MenuTarget := nil;
+  MenuBody := '';
   FreeAndNil(Dynamic);
   inherited;
 end;
@@ -774,32 +791,118 @@ begin
   {$endif}
 end;
 
+procedure TChatView.FocusCompose;
+begin
+  {$ifndef android}
+  { Desktop focus normally follows the pointer, which is still over the menu. }
+  Container.ForceCaptureInput := ChatEdit;
+  {$endif}
+  ChatEdit.Focused := True;
+end;
+
+procedure TChatView.ClearReply;
+begin
+  DraftReplyID := 0;
+  DraftReplyAuthor := '';
+  DraftReplyBody := '';
+end;
+
+procedure TChatView.ReplyTo;
+begin
+  if MenuReplyID = 0 then Exit;
+  DraftReplyID := MenuReplyID;
+  DraftReplyBody := ReplyExcerpt(MenuBody);
+  DraftReplyAuthor := MenuAuthor;
+  SaveFields;
+  Notice := '';
+  Dirty := True;
+  FocusCompose;
+end;
+
+function TChatView.ReplyCaption(const Author, Body: string; Limit: Integer): string;
+var
+  Nickname: string;
+begin
+  if Body = '' then Exit('Original message unavailable');
+  if Author = Store.JID then Nickname := 'You' else Nickname := ShortText(Nick(Author),16);
+  Result := ShortText(Nickname + ' · ' + ReplyExcerpt(Body), Limit);
+end;
+
+procedure TChatView.FitReplyCaption(L: TCastleLabel; MaxWidth: Single);
+var
+  S: string;
+  N: Integer;
+begin
+  S := L.Caption;
+  N := StringLength(S);
+  while (N > 1) and (L.EffectiveWidth > MaxWidth) do
+  begin
+    Dec(N);
+    L.Caption := StringCopy(S,1,N) + '…';
+  end;
+end;
+
+procedure TChatView.CreateEditMenu;
+begin
+  if EditMenu <> nil then Exit;
+  EditMenu := Panel(Self,0,0,MenuItemWidth*2,MenuHeight,Teal);
+  MenuCopy := Button(EditMenu,0,0,MenuItemWidth,MenuHeight,'Copy',Ord(acCopyInput));
+  MenuPaste := Button(EditMenu,0,0,MenuItemWidth,MenuHeight,'Paste',Ord(acPasteInput));
+  MenuReply := Button(EditMenu,0,0,MenuItemWidth,MenuHeight,'Reply',Ord(acReply));
+  MenuCopyMessage := Button(EditMenu,MenuItemWidth,0,MenuItemWidth,MenuHeight,'Copy',Ord(acCopyMessage));
+end;
+
 procedure TChatView.ShowEditMenu(E: TCastleEdit);
-const
-  ItemWidth = 82;
-  MenuHeight = 44;
 var
   X, Y: Single;
 begin
-  if EditMenu = nil then
-  begin
-    EditMenu := Panel(Self,0,0,ItemWidth*2,MenuHeight,Teal);
-    MenuCopy := Button(EditMenu,0,0,ItemWidth,MenuHeight,'Copy',Ord(acCopyInput));
-    MenuPaste := Button(EditMenu,0,0,ItemWidth,MenuHeight,'Paste',Ord(acPasteInput));
-  end;
+  CreateEditMenu;
+  MenuBody := '';
   MenuTarget := E;
+  MenuReply.Exists := False;
+  MenuCopyMessage.Exists := False;
+  MenuPaste.Exists := True;
   MenuCopy.Exists := (E.PasswordChar = #0) and (E.Text <> '');
-  if MenuCopy.Exists then EditMenu.Width := 2*ItemWidth else EditMenu.Width := ItemWidth;
-  MenuPaste.Translation := Vector2(EditMenu.Width-ItemWidth,0);
+  if MenuCopy.Exists then EditMenu.Width := 2*MenuItemWidth
+  else EditMenu.Width := MenuItemWidth;
+  MenuPaste.Translation := Vector2(EditMenu.Width-MenuItemWidth,0);
   X := E.Translation.X + (E.Width-EditMenu.Width)/2;
   Y := E.Translation.Y + E.EffectiveHeight + 5;
   EditMenu.Translation := Vector2(EnsureRange(X,4,W-EditMenu.Width-4),Y);
   EditMenu.Exists := True;
 end;
 
+procedure TChatView.ShowMessageMenu(Bubble: TBarevBubble; const Position: TVector2);
+var
+  P: TVector2;
+  X, Y: Single;
+begin
+  CreateEditMenu;
+  MenuTarget := nil;
+  MenuBody := Bubble.Body;
+  MenuReplyID := Bubble.ReplyID;
+  if Bubble.Outgoing then MenuAuthor := Store.JID else MenuAuthor := Peer;
+  MenuCopy.Exists := False;
+  MenuPaste.Exists := False;
+  MenuReply.Exists := MenuReplyID <> 0;
+  MenuCopyMessage.Exists := True;
+  if MenuReply.Exists then EditMenu.Width := 2*MenuItemWidth else EditMenu.Width := MenuItemWidth;
+  MenuCopyMessage.Translation := Vector2(EditMenu.Width-MenuItemWidth,0);
+  P := ContainerToLocalPosition(Position);
+  X := EnsureRange(P.X-EditMenu.Width/2,4,W-EditMenu.Width-4);
+  Y := P.Y + 12;
+  if Y + MenuHeight > ContentTop then Y := P.Y - MenuHeight - 12;
+  Y := Max(ChatEdit.Translation.Y, Y);
+  EditMenu.Translation := Vector2(X,Y);
+  EditMenu.Exists := True;
+end;
+
 procedure TChatView.HideEditMenu;
 begin
   MenuTarget := nil;
+  MenuBody := '';
+  MenuAuthor := '';
+  MenuReplyID := 0;
   if EditMenu <> nil then EditMenu.Exists := False;
 end;
 
@@ -810,7 +913,13 @@ end;
 
 function TChatView.PreviewPress(const Event: TInputPressRelease): Boolean;
 begin
-  if (MenuTarget <> nil) and Event.IsMouseButton(TCastleMouseButton.buttonLeft)
+  {$ifndef android}
+  if (ChatEdit <> nil) and (Container.ForceCaptureInput = ChatEdit) and
+    Event.IsMouseButton(TCastleMouseButton.buttonLeft) and
+    not ChatEdit.RenderRect.Contains(Event.Position) then
+    Container.ForceCaptureInput := nil;
+  {$endif}
+  if (EditMenu <> nil) and EditMenu.Exists and Event.IsMouseButton(TCastleMouseButton.buttonLeft)
     and not EditMenu.RenderRect.Contains(Event.Position) then HideEditMenu;
   Result := inherited;
 end;
@@ -901,7 +1010,7 @@ end;
 
 procedure TChatView.LongPress(const Sender: TCastleUserInterface);
 begin
-  if Sender is TBarevBubble then CopyText(TBarevBubble(Sender).Body)
+  if Sender is TBarevBubble then ShowMessageMenu(TBarevBubble(Sender), HoldStart)
   else ShowEditMenu(TCastleEdit(Sender));
 end;
 
@@ -1017,6 +1126,7 @@ procedure TChatView.Switch(ToPage: TPage);
 begin
   HoldTarget := nil;
   HideEditMenu;
+  if ToPage in [pgSetup,pgContacts,pgError] then ClearReply;
   {$ifdef android}PasteTarget := nil;{$endif}
   if Page in [pgBackup, pgRestore] then
   begin
@@ -1030,6 +1140,9 @@ begin
   end;
   if (Page = pgChat) and (ChatEdit <> nil) then
   begin
+    {$ifndef android}
+    if Container.ForceCaptureInput = ChatEdit then Container.ForceCaptureInput := nil;
+    {$endif}
     ChatEdit.Focused := False;
     ChatEdit.Exists := False;
   end;
@@ -1059,6 +1172,8 @@ begin
   case Action of
     Ord(acCopyInput): CopyText(MenuTarget.Text);
     Ord(acPasteInput): RequestPaste(MenuTarget);
+    Ord(acReply): ReplyTo;
+    Ord(acCopyMessage): CopyText(MenuBody);
     Ord(acPasteAddress): RequestPaste(Edits[0]);
     Ord(acPasteKey): RequestPaste(Edits[1]);
     else Act(Action);
@@ -1091,6 +1206,7 @@ begin
         Exit;
       end;
       Peer := Rows[Action - RowAction].JID;
+      ClearReply;
       Fields[3] := '';
       if ChatEdit <> nil then ChatEdit.Text := '';
       Switch(pgChat);
@@ -1240,6 +1356,7 @@ begin
             Connect;
           end;
           Peer := BarevJID(Fields[0]);
+          ClearReply;
           Fields[3] := '';
           if ChatEdit <> nil then ChatEdit.Text := '';
           Switch(pgChat);
@@ -1249,13 +1366,19 @@ begin
           if Trim(Fields[3]) = '' then Exit;
           Session.Acquire;
           try
-            Session.Send(Peer, Fields[3]);
+            Session.Send(Peer, Fields[3], DraftReplyID);
+            ClearReply;
             Fields[3] := '';
             if ChatEdit <> nil then ChatEdit.Text := '';
             Before := 0;
           finally
             Session.Release;
           end;
+        end;
+      acCancelReply:
+        begin
+          ClearReply;
+          FocusCompose;
         end;
       acMore: Before := Oldest;
       acRecent: Before := 0;
@@ -1423,7 +1546,9 @@ var
   Y,X,BW,BH: Single;
   Bubble: TBarevBubble;
   Body: TCastleLabel;
-  Stamp: string;
+  Stamp, Original, Author, Caption: string;
+  Quote: TCastleRectangleControl;
+  QuoteText: TCastleLabel;
   InputY, ChatBottom: Single;
   Offer: Integer;
   ImageIndex, FileIndex, Percent: Integer;
@@ -1443,6 +1568,16 @@ begin
   ChatInput(74,InputY,W-168);
   Button(Self,W-86,InputY,74,40,'Send',Ord(acSend));
   ChatBottom := InputY + Max(ChatEdit.Height,42) + 12;
+  if DraftReplyID <> 0 then
+  begin
+    Quote := Panel(Self,8,ChatBottom,W-16,40,White);
+    TextAt(Quote,10,26,12,'Replying to',Teal);
+    QuoteText := TextAt(Quote,10,6,14,ReplyCaption(DraftReplyAuthor,DraftReplyBody,
+      Trunc((W-80)/8.5)),Ink);
+    FitReplyCaption(QuoteText,W-68);
+    Button(Self,W-48,ChatBottom,40,40,'×',Ord(acCancelReply),True);
+    ChatBottom := ChatBottom+48;
+  end;
   Offer := Session.OfferSize(Peer);
   if Offer > 0 then
   begin
@@ -1480,9 +1615,11 @@ begin
     Oldest := Msg.ID;
     Bubble := TBarevBubble.Create(Dynamic);
     Area.ScrollArea.InsertFront(Bubble);
-    if Msg.Thumbnail = '' then
+    if (Msg.Thumbnail = '') and (Trim(Msg.Body) <> '') then
     begin
       Bubble.Body := Msg.Body;
+      Bubble.Outgoing := Msg.Outgoing;
+      if Msg.WireID <> '' then Bubble.ReplyID := Msg.ID;
       Bubble.OnPress := @BeginHold;
     end;
     Body := TextAt(Bubble,12,29,16,Msg.Body,Ink);
@@ -1497,6 +1634,18 @@ begin
     end;
     BW := Max(Body.EffectiveWidth,TextAt(Bubble,12,8,12,Stamp,Muted).EffectiveWidth) + 24;
     BH := Body.EffectiveHeight + 40;
+    if Msg.Reply.ID <> '' then
+    begin
+      if not Store.ReplySource(Peer,Msg.Reply,Original,Author) then Original := '';
+      Caption := ReplyCaption(Author,Original,Trunc((W*0.79-40)/8));
+      Quote := Panel(Bubble,12,BH-2,1,25,Paper);
+      Panel(Quote,0,0,3,25,Teal);
+      QuoteText := TextAt(Quote,10,5,13,Caption,Muted);
+      FitReplyCaption(QuoteText,W*0.79-42);
+      BW := Max(BW,QuoteText.EffectiveWidth+42);
+      Quote.Width := BW-24;
+      BH := BH+32;
+    end;
     if Msg.Thumbnail <> '' then
     begin
       PictureIDs[ImageIndex] := Msg.ID;
@@ -1725,6 +1874,7 @@ begin
   if HoldTarget <> ChatEdit then HoldTarget := nil;
   if MenuTarget <> ChatEdit then MenuTarget := nil;
   EditMenu := nil;
+  MenuBody := '';
   {$ifdef android}
   if (PasteTarget <> ChatEdit) and (PasteTarget <> BackupEdit) then PasteTarget := nil;
   {$endif}
@@ -1812,8 +1962,8 @@ begin
         LastDraft := ChatEdit.Text;
         Session.Typing(Peer,LastDraft <> '');
       end;
-      { Presence changes can arrive during a drag or a long press. }
-      if (Revision <> Session.Revision) and
+      { Keep the message menu in place while the user is choosing an action. }
+      if (Revision <> Session.Revision) and (MenuBody = '') and
         not (TCastleMouseButton.buttonLeft in Container.MousePressed) then
       begin
         if (Area <> nil) and (Area.Scroll < Area.ScrollMax-1) then
