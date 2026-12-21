@@ -7,12 +7,15 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentResolver;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
 import android.provider.MediaStore;
+import android.util.Log;
 import android.view.View;
 import android.widget.Toast;
 import androidx.core.content.FileProvider;
@@ -41,16 +44,23 @@ public final class ServiceBarev extends ServiceAbstract {
     private static final int REQUEST_SAVE_QR = 4736;
     private static final int REQUEST_PICK_QR = 4737;
     private static final int REQUEST_CAPTURE_QR = 4738;
+    private static final String LISTEN_IN_BACKGROUND = "listen_in_background";
     private File exportSource;
     private File qrCameraFile;
     private File pictureSource;
     private String pictureName, pictureMime;
     private int exportRequestCode;
+    private boolean startingListener;
+    private final Runnable listenerChanged = () -> {
+        startingListener = false;
+        reportBackgroundListening();
+    };
     public ServiceBarev(MainActivity activity) { super(activity); }
     @Override public String getName() { return "barev_mobile"; }
 
     @Override public void onCreate() {
         super.onCreate();
+        BarevListener.setNativeOwner(true, true);
         /* This service is created after ServiceMiscellaneous, so this listener
            replaces its system-bar listener with the same reporting plus the
            on-screen keyboard inset. The application draws edge-to-edge, so the
@@ -82,6 +92,35 @@ public final class ServiceBarev extends ServiceAbstract {
             }
         } catch (SocketException | SecurityException ignored) { }
         return "";
+    }
+
+    private SharedPreferences preferences() {
+        return getActivity().getSharedPreferences("barev", Context.MODE_PRIVATE);
+    }
+
+    private Intent listenerIntent() {
+        return new Intent(getActivity(), BarevListener.class);
+    }
+
+    private void reportBackgroundListening() {
+        String state = "off";
+        if (preferences().getBoolean(LISTEN_IN_BACKGROUND, false)) {
+            if (BarevListener.listening) state = "listening";
+            else state = startingListener ? "starting" : "stopped";
+        }
+        messageSend(new String[]{"barev-background-state", state});
+    }
+
+    private void startBackgroundListening() {
+        try {
+            Activity activity = getActivity();
+            if (Build.VERSION.SDK_INT >= 26)
+                startingListener = activity.startForegroundService(listenerIntent()) != null;
+            else startingListener = activity.startService(listenerIntent()) != null;
+        } catch (IllegalStateException | SecurityException error) {
+            startingListener = false;
+            Log.w("ServiceBarev", "Could not start background listening", error);
+        }
     }
 
     private byte[] readImage(Uri uri) throws IOException {
@@ -324,15 +363,22 @@ public final class ServiceBarev extends ServiceAbstract {
                 if (Build.VERSION.SDK_INT < 33)
                     Toast.makeText(activity, "Copied", Toast.LENGTH_SHORT).show();
                 return true;
+            case "barev-background-query":
+                reportBackgroundListening();
+                return true;
             case "barev-background":
-                Intent intent = new Intent(activity, BarevListener.class);
-                if (p[1].equals("on")) {
+                boolean enabled = p[1].equals("on");
+                preferences().edit().putBoolean(LISTEN_IN_BACKGROUND, enabled).apply();
+                if (enabled) {
+                    startBackgroundListening();
                     if (Build.VERSION.SDK_INT >= 33 && activity.checkSelfPermission(
                             "android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED)
                         activity.requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 4731);
-                    if (Build.VERSION.SDK_INT >= 26) activity.startForegroundService(intent);
-                    else activity.startService(intent);
-                } else activity.stopService(intent);
+                } else {
+                    startingListener = false;
+                    activity.stopService(listenerIntent());
+                }
+                reportBackgroundListening();
                 return true;
             default:
                 return false;
@@ -466,13 +512,22 @@ public final class ServiceBarev extends ServiceAbstract {
 
     @Override public void onResume() {
         BarevListener.visible = true;
+        BarevListener.onListeningChanged = listenerChanged;
         BarevListener.clear(getActivity());
+        startingListener = false;
+        if (preferences().getBoolean(LISTEN_IN_BACKGROUND, false) && !BarevListener.listening)
+            startBackgroundListening();
+        reportBackgroundListening();
     }
-    @Override public void onPause() { BarevListener.visible = false; }
+    @Override public void onPause() {
+        BarevListener.visible = false;
+        if (BarevListener.onListeningChanged == listenerChanged)
+            BarevListener.onListeningChanged = null;
+    }
     @Override public void onDestroy() {
+        BarevListener.setNativeOwner(true, false);
         deleteQRFile();
         new File(getActivity().getCacheDir(), "barev-backup-input").delete();
         deleteTemporaryOutputs();
-        getActivity().stopService(new Intent(getActivity(), BarevListener.class));
     }
 }

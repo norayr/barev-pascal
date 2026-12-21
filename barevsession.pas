@@ -7,6 +7,7 @@ interface
 uses Classes, SysUtils, Barev, BarevTypes, BarevStore, BarevDirect, BarevStream;
 
 type
+  TBarevAllowNetwork = function: Boolean;
   TBarevSession = class(TThread)
   private
     FStore: TBarevStore;
@@ -25,6 +26,7 @@ type
       DirectState: TDirectPhase;
     end;
     FOnIncoming: TNotifyEvent;
+    FAllowNetwork: TBarevAllowNetwork;
     procedure Received(Buddy: TBarevBuddy; const Body: string);
     procedure ReceivedChat(Buddy: TBarevBuddy; const Packet: TBarevPacket);
     procedure ReceivedImage(Buddy: TBarevBuddy; const Data: string);
@@ -37,7 +39,8 @@ type
   protected
     procedure Execute; override;
   public
-    constructor Create(Store: TBarevStore; OnIncoming: TNotifyEvent = nil);
+    constructor Create(Store: TBarevStore; OnIncoming: TNotifyEvent = nil;
+      AllowNetwork: TBarevAllowNetwork = nil);
     destructor Destroy; override;
     { Hold the session lock while reading status or using the store. }
     procedure Acquire;
@@ -65,7 +68,8 @@ implementation
 
 uses BarevImages, BarevPictures;
 
-constructor TBarevSession.Create(Store: TBarevStore; OnIncoming: TNotifyEvent);
+constructor TBarevSession.Create(Store: TBarevStore; OnIncoming: TNotifyEvent;
+  AllowNetwork: TBarevAllowNetwork);
 begin
   inherited Create(True);
   InitCriticalSection(Lock);
@@ -73,6 +77,7 @@ begin
   FMyStatus := bsAvailable;
   FMyStatusMessage := '';
   FOnIncoming := OnIncoming;
+  FAllowNetwork := AllowNetwork;
   Start;
 end;
 
@@ -430,7 +435,18 @@ begin
       Acquire;
       try
         try
-          if (Client = nil) and (GetTickCount64 >= RetryAt) then
+          if Assigned(FAllowNetwork) and not FAllowNetwork() then
+          begin
+            if Client <> nil then
+            begin
+              FreeAndNil(Client);
+              Flights := nil;
+              Inc(FRevision);
+            end;
+            FError := '';
+            RetryAt := 0;
+          end
+          else if (Client = nil) and (GetTickCount64 >= RetryAt) then
           begin
             Client := FStore.NewClient;
             SetLength(Flights, Client.GetBuddyCount);

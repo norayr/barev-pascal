@@ -67,8 +67,11 @@ in the private profile. Choose **Save file…** in history to export a copy.
 Use **Key** in a chat to review a contact or change the port. Removing a
 contact retains its key and history. Replacing a key requires confirmation
 and an empty outbox for that contact. On Android, **My ID → Listen in
-background** starts a foreground service for the current session. Allow
-notifications to see new-message alerts. Closing the task ends listening.
+background** starts a foreground service and remembers your choice on the
+device. Barev keeps listening when you press Home, lock the screen, or
+remove it from Recents, while Yggdrasil stays connected. Turn background
+listening off in **My ID** to stop the service and keep it off on the
+next launch. Allow notifications to see new-message alerts.
 
 The private `profile/barev.sqlite` database contains one account, its
 Ed25519 seed, pins, conversation history and unread state. The identity
@@ -195,7 +198,7 @@ outside the repository. By default, `build/android-play.sh` reads them from
 different private key location.
 
 ```sh
-bash build/android-play.sh build/android 0.5 5
+bash build/android-play.sh build/android 0.6 6
 ```
 
 The version and version code must match `app/CastleEngineManifest.xml`. The

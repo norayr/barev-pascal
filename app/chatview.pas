@@ -12,7 +12,7 @@ uses UnicodeDUCET, FPWideString, Classes, SysUtils, DateUtils, Math, CastleWindo
   CastleInternalRichText, CastleRectangles, BarevNet, BarevAddress, BarevTypes,
   BarevTLS, BarevStore, BarevSession, BarevPictures, BarevDirect, BarevQR,
   BarevQRCode, BarevQRDecode, BarevReply, CastleImages
-  {$ifdef android}, CastleMessaging, CastleStringUtils{$endif};
+  {$ifdef android}, CastleMessaging, CastleStringUtils, BarevAndroidSession{$endif};
 
 const
   Teal: TCastleColor = (X: 0.07; Y: 0.41; Z: 0.40; W: 1);
@@ -62,6 +62,9 @@ type
 
   TPage = (pgSetup, pgContacts, pgIdentity, pgAdd, pgScan, pgVerify, pgRemove,
     pgChat, pgPicture, pgPreview, pgError, pgBackup, pgRestore, pgQR);
+  {$ifdef android}
+  TBackgroundListening = (blUnknown, blOff, blStarting, blListening, blStopped);
+  {$endif}
   TAction = (acBack, acSetup, acAdd, acIdentity, acCompare, acApprove, acSend,
     acCopyAddress, acCopyKey, acEdit, acMore, acRecent, acDetect, acBackground,
     acRemove, acConfirmRemove, acPicture, acAvatar, acClearAvatar, acOnline, acAway,
@@ -97,12 +100,13 @@ type
     {$ifdef android}
     PasteTarget: TCastleEdit;
     PasteRequest: QWord;
+    BackgroundListening: TBackgroundListening;
     {$endif}
     Dynamic: TComponent;
     Area: TCastleScrollView;
     Revision: QWord;
     Before, Oldest: Int64;
-    Dirty, Background, Editing, YggdrasilOffline: Boolean;
+    Dirty, Editing, YggdrasilOffline: Boolean;
     LastYggdrasilCheck: QWord;
     {$ifdef android}SavingPicture: Boolean;{$endif}
     W, H, ContentTop: Single;
@@ -114,7 +118,7 @@ type
     {$endif}
     procedure Switch(ToPage: TPage);
     procedure Connect;
-    procedure Incoming(Sender: TObject);
+    procedure Disconnect;
     procedure Detect;
     procedure Click(Sender: TObject);
     procedure Act(Action: Integer);
@@ -246,7 +250,7 @@ begin
     raise EBarevStore.Create('Use a password of at least 8 characters');
   if Store.JID <> '' then
     raise EBarevStore.Create('Restore is only possible in an empty profile');
-  FreeAndNil(Session);
+  Disconnect;
   try
     Store.ImportBackup(BackupPath, BackupPassword);
   finally
@@ -660,7 +664,11 @@ begin
     if GetEnvironmentVariable('BAREV_PROFILE') <> '' then
       Profile := ExpandFileName(GetEnvironmentVariable('BAREV_PROFILE'));
     {$endif}
+    {$ifdef android}
+    Store := BarevAndroidSession.OpenProfile(Profile);
+    {$else}
     Store := TBarevStore.Create(Profile);
+    {$endif}
     if Store.JID = '' then
     begin
       Switch(pgSetup);
@@ -713,8 +721,13 @@ begin
     BackupEdit.Focused := False;
     FreeAndNil(BackupEdit);
   end;
-  FreeAndNil(Session);
+  {$ifdef android}
+  Session := nil;
+  Store := nil;
+  {$else}
+  Disconnect;
   FreeAndNil(Store);
+  {$endif}
   EditMenu := nil;
   MenuTarget := nil;
   MenuBody := '';
@@ -724,19 +737,21 @@ end;
 
 procedure TChatView.Connect;
 begin
-  FreeAndNil(Session);
-  Session := TBarevSession.Create(Store, @Incoming);
+  {$ifdef android}
+  Session := BarevAndroidSession.Connect;
+  {$else}
+  Disconnect;
+  Session := TBarevSession.Create(Store);
+  {$endif}
 end;
 
-procedure TChatView.Incoming(Sender: TObject);
-{$ifdef android}
-var
-  F: THandle;
-{$endif}
+procedure TChatView.Disconnect;
 begin
   {$ifdef android}
-  F := FileCreate(Profile + '/incoming');
-  if F <> THandle(-1) then FileClose(F);
+  BarevAndroidSession.Disconnect;
+  Session := nil;
+  {$else}
+  FreeAndNil(Session);
   {$endif}
 end;
 
@@ -1117,6 +1132,14 @@ begin
   begin
     UpdateAddress(Parts[1], Parts[2] = 'detect');
     Exit;
+  end else if Parts[0] = 'barev-background-state' then
+  begin
+    if Parts.Count <> 2 then Exit;
+    if Parts[1] = 'off' then BackgroundListening := blOff
+    else if Parts[1] = 'starting' then BackgroundListening := blStarting
+    else if Parts[1] = 'listening' then BackgroundListening := blListening
+    else if Parts[1] = 'stopped' then BackgroundListening := blStopped;
+    if Page <> pgIdentity then Exit;
   end else Exit(False);
   Dirty := True;
 end;
@@ -1247,7 +1270,11 @@ begin
           Connect;
           Switch(pgIdentity);
         end;
-      acIdentity: Switch(pgIdentity);
+      acIdentity:
+        begin
+          Switch(pgIdentity);
+          {$ifdef android}Messaging.Send(['barev-background-query']);{$endif}
+        end;
       acExportBackup:
         begin
           BackupPassword := '';
@@ -1339,7 +1366,7 @@ begin
       acRemove: Switch(pgRemove);
       acConfirmRemove:
         begin
-          FreeAndNil(Session);
+          Disconnect;
           try
             Store.Remove(Peer);
           finally
@@ -1349,7 +1376,7 @@ begin
         end;
       acApprove:
         begin
-          FreeAndNil(Session);
+          Disconnect;
           try
             Store.Approve(Fields[0], Fields[1], Previous, Port);
           finally
@@ -1384,10 +1411,11 @@ begin
       acRecent: Before := 0;
       acBackground:
         begin
-          Background := not Background;
           {$ifdef android}
-          if Background then Messaging.Send(['barev-background', 'on'])
-          else Messaging.Send(['barev-background', 'off']);
+          case BackgroundListening of
+            blOff: Messaging.Send(['barev-background', 'on']);
+            blStarting, blListening, blStopped: Messaging.Send(['barev-background', 'off']);
+          end;
           {$endif}
         end;
     end;
@@ -1754,8 +1782,17 @@ begin
         Button(Self,36+2*Trunc((W-56)/3),H-566,Trunc((W-56)/3),40,'Busy',Ord(acDND),
           Session.MyStatus <> bsDoNotDisturb);
         {$ifdef android}
-        if Background then S := 'Stop background listening' else S := 'Listen in background';
-        Button(Self,20,H-622,W-40,44,S,Ord(acBackground));
+        case BackgroundListening of
+          blOff: S := 'Listen in background';
+          blStarting, blStopped: S := 'Turn off background listening';
+          blListening: S := 'Stop background listening';
+          else S := '';
+        end;
+        if S <> '' then Button(Self,20,H-622,W-40,44,S,Ord(acBackground));
+        if BackgroundListening = blStarting then
+          TextAt(Self,20,H-650,14,'Starting background listening…',Muted).MaxWidth := W-40
+        else if BackgroundListening = blStopped then
+          TextAt(Self,20,H-650,14,'Background listening is not running.',Warning).MaxWidth := W-40;
         {$endif}
       end;
     pgVerify:

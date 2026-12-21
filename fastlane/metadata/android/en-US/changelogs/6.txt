@@ -1,0 +1,1 @@
+Turn on My ID → Listen in background once. Barev remembers the setting and continues listening when you lock the screen, switch apps, or swipe Barev out of Recents. Yggdrasil must stay connected. Turn the setting off in My ID whenever you want to stop background listening.

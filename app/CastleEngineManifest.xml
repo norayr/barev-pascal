@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <project name="barev_chat" caption="Barev" qualified_name="am.norayr.barev"
-         standalone_source="barev_chat.dpr" game_units="ChatView">
-  <version value="0.5" code="5" />
+         standalone_source="barev_chat.dpr" android_source="barev_chat_android.lpr" game_units="ChatView">
+  <version value="0.6" code="6" />
   <icons><icon path="icon.png" /></icons>
   <android min_sdk_version="24" compile_sdk_version="36" target_sdk_version="36">
     <services>

@@ -44,7 +44,7 @@ if [[ $migration == --migration ]]; then
   # migration package can upgrade the old preview without clearing its data.
   variant="$stage/migration/app"
   mkdir -p "$variant/castle-engine-output/android"
-  cp -r ./{*.dpr,*.pas,CastleEngineManifest.xml,data,icon.png} "$variant/"
+  cp -r ./{*.dpr,*.lpr,*.pas,CastleEngineManifest.xml,data,icon.png} "$variant/"
   cp "$app"/castle-engine-output/android/libbarev_chat_android_{arm,aarch64}.so \
     "$variant/castle-engine-output/android/"
   sed -i -e 's/caption="Barev"/caption="Barev migration"/' \

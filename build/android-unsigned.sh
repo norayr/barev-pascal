@@ -73,7 +73,7 @@ sed -i 's/^  Result := Manifest.Dependencies;$/  Result := Manifest.Dependencies
 (cd "$CASTLE_ENGINE_PATH" && ./tools/build-tool/castle-engine_compile.sh)
 
 cp "$root"/*.pas "$stage/project/"
-cp -r "$root/app"/{*.dpr,*.pas,*.xml,data,icon.png} "$stage/project/app/"
+cp -r "$root/app"/{*.dpr,*.lpr,*.pas,*.xml,data,icon.png} "$stage/project/app/"
 cp -r "$root/third_party/zxing" "$stage/project/third_party/"
 cd "$stage/project/app"
 "$tool/castle-engine" package --target=android --mode=release --compiler-option=-dCASTLE_DISABLE_LIBPNG

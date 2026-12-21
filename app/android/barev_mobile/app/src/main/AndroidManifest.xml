@@ -6,8 +6,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING"/>
     <application android:allowBackup="false">
         <service android:name="io.castleengine.BarevListener"
-                 android:exported="false" android:foregroundServiceType="remoteMessaging"
-                 android:stopWithTask="true"/>
+                 android:exported="false" android:foregroundServiceType="remoteMessaging"/>
         <provider android:name="androidx.core.content.FileProvider"
                   android:authorities="${applicationId}.barev.fileprovider"
                   android:exported="false" android:grantUriPermissions="true">

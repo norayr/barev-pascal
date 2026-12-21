@@ -19,6 +19,12 @@ var
   History: THistory;
   Photo, SavedAvatar, Original, Author, FirstWireID, ReplyWireID: string;
   FirstID, ReplyID: Int64;
+  NetworkEnabled: LongInt = 1;
+
+function NetworkAllowed: Boolean;
+begin
+  Result := InterlockedCompareExchange(NetworkEnabled, 0, 0) <> 0;
+end;
 
 procedure WithinDeadline;
 begin
@@ -48,7 +54,7 @@ begin
     FirstWireID := A.History(B.JID)[0].WireID;
     FreeAndNil(A);
     A := TBarevStore.Create(DirA);
-    Alice := TBarevSession.Create(A);
+    Alice := TBarevSession.Create(A, nil, @NetworkAllowed);
     Bob := TBarevSession.Create(B);
     Deadline := GetTickCount64 + 15000;
     repeat
@@ -161,12 +167,29 @@ begin
       Bob.Acquire;
       try Got := Bob.Status(A.JID) = 'Online'; finally Bob.Release; end;
     until Got;
+    InterlockedExchange(NetworkEnabled, 0);
+    Deadline := GetTickCount64 + 15000;
+    repeat
+      Sleep(40);
+      WithinDeadline;
+      Alice.Acquire;
+      try Got := Alice.Status(B.JID) = 'Offline'; finally Alice.Release; end;
+      Bob.Acquire;
+      try Got := Got and (Bob.Status(A.JID) = 'Offline'); finally Bob.Release; end;
+    until Got;
+    InterlockedExchange(NetworkEnabled, 1);
+    repeat
+      Sleep(40);
+      WithinDeadline;
+      Bob.Acquire;
+      try Got := Bob.Status(A.JID) = 'Online'; finally Bob.Release; end;
+    until Got;
     FreeAndNil(Bob);
     FreeAndNil(B);
     B := TBarevStore.Create(DirB);
     if (B.Avatar(A.JID) <> SavedAvatar) or (B.ImageBytes(History[0].ID) <> Photo) then
       raise Exception.Create('Lost media on reopening profile');
-    WriteLn('Pinned chat, reply, typing, presence, avatar and persisted image: OK');
+    WriteLn('Pinned chat, reply, typing, presence, avatar, persisted image and network restart: OK');
   finally
     Alice.Free;
     Bob.Free;
