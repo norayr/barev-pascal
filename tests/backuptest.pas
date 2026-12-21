@@ -4,7 +4,7 @@ program BackupTest;
 
 uses
   {$ifdef unix}cthreads,{$endif}
-  SysUtils, Classes, BaseUnix, Barev, BarevStore, BarevTLS, BarevAddress;
+  SysUtils, Classes, BaseUnix, Barev, BarevStore, BarevTLS, BarevAddress, BarevReactions;
 
 const
   Peer = 'Անի@200::2';
@@ -82,6 +82,9 @@ begin
     Source.Receive(Peer, 'Backup message');
     Source.Enqueue(Peer, 'Original');
     History := Source.History(Peer);
+    Source.ToggleReaction(Peer, History[0].ID, '👍');
+    Check(Source.ReceiveReactions(Peer, History[0].WireID, DecodeReactions('🎉')),
+      'stored remote reaction');
     Source.Enqueue(Peer, 'Reply', History[0].ID);
     Check(fpMkDir(Source.FileDir, &700) = 0, 'Cannot create downloads directory');
     ReceivedFile := IncludeTrailingPathDelimiter(Source.FileDir) + 'sample.file';
@@ -138,6 +141,8 @@ begin
       FileExists(History[0].FilePath), 'imported history and received file');
     Check((History[1].Body = 'Reply') and Target.ReplySource(Peer, History[1].Reply, Original, Author)
       and (Original = 'Original') and (Author = Target.JID), 'imported reply link');
+    Check((EncodeReactions(History[2].Mine) = '👍') and
+      (EncodeReactions(History[2].Theirs) = '🎉'), 'imported reactions');
     Check(ExtractFileName(History[0].FilePath) = 'sample.file',
       'imported received file path');
   finally

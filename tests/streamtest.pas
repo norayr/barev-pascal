@@ -4,7 +4,7 @@ program StreamTest;
 
 uses
   cthreads, SysUtils, Sockets, BarevTLS, BarevStream, BarevXML, BarevImages, BarevDirect,
-  BarevNet, BarevReply;
+  BarevNet, BarevReply, BarevReactions;
 
 const
   Alice = 'alice@200::1';
@@ -181,6 +181,25 @@ begin
       '<fallback xmlns="'+FallbackNS+'" for="another-feature"><body start="0" end="2"/></fallback></message>',seMessage);
     Check((P.Reply.ID = 'one') and (P.Reply.Author = '') and (P.ReplyBody = 'plain'),
       'reply without author and unrelated fallback ignored');
+    Deliver(BuildReactions(Alice,Bob,'reaction-1','origin', DecodeReactions('👍'#10'❤️')),seMessage);
+    Check((P.Body = '') and (P.ReactionTarget = 'origin') and
+      (EncodeReactions(P.Reactions) = '👍'#10'❤️'), 'bodyless reaction set');
+    Deliver('<message><reactions xmlns="'+ReactionsNS+'" id="origin"><reaction>❤</reaction>'+
+      '<reaction>❤️</reaction><reaction>no</reaction></reactions></message>',seMessage);
+    Check((P.ReactionTarget = 'origin') and (EncodeReactions(P.Reactions) = '❤'),
+      'ignoring duplicate presentations and non-emoji text');
+    Deliver(BuildReactions(Alice,Bob,'reaction-2','origin',nil),seMessage);
+    Check((P.ReactionTarget = 'origin') and (Length(P.Reactions) = 0), 'clearing reactions');
+    Deliver('<message><reactions xmlns="'+ReactionsNS+'" id="origin"/>'+
+      '<reactions xmlns="'+ReactionsNS+'" id="other"/></message>',seMessage);
+    Check(P.ReactionTarget = '', 'multiple reaction wrappers ignored');
+    Deliver('<message type="error" id="reaction-2"><error type="modify">'+
+      '<not-acceptable xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></message>',seMessage);
+    Check(P.ReactionRejected and (P.ID = 'reaction-2'), 'reaction rejection');
+    Deliver('<iq type="get" id="disco-1"><query xmlns="'+DiscoInfoNS+'"/></iq>',seIQ);
+    Check(P.DiscoRequest and (P.DiscoNode = '') and
+      (Pos('<feature var="'+ReactionsNS+'"/>', BuildReactionDisco(Bob,Alice,P.ID,P.DiscoNode)) <> 0),
+      'reaction service discovery');
     Deliver('<message><html xmlns="http://jabber.org/protocol/xhtml-im"><body xmlns="http://www.w3.org/1999/xhtml">'+
       '<img src="cid:'+CID+'"/></body></html></message>',seMessage);
     { The first request on a new stream is bi1. Place the forged result ahead

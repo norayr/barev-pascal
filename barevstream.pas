@@ -4,7 +4,7 @@ unit BarevStream;
 
 interface
 
-uses SysUtils, Sockets, BarevTLS, BarevImages, BarevDirect, BarevReply;
+uses SysUtils, Sockets, BarevTLS, BarevImages, BarevDirect, BarevReply, BarevReactions;
 
 type
   TStreamEvent = (seWait, seReady, seMessage, sePresence, seIQ, seClosed);
@@ -13,6 +13,9 @@ type
     Kind, ID, Show, Status, ChatState, Photo, AvatarMime, Avatar: string;
     WireID, ReplyBody: string;
     Reply: TReplyReference;
+    ReactionTarget, DiscoNode: string;
+    Reactions: TReactions;
+    ReactionRejected, DiscoRequest: Boolean;
     HasPhoto, HasVCard, Handled: Boolean;
     Pictures: TImageList;
   end;
@@ -291,6 +294,63 @@ begin
   end;
 end;
 
+procedure ReadReactions(Item: TDOMElement; var Packet: TBarevPacket);
+var
+  Child, Node, Part: TDOMNode;
+  Target, Emoji: string;
+  Count: Integer;
+begin
+  if Packet.Kind = 'error' then
+  begin
+    Node := ChildOf(Item, ClientNS, 'error');
+    Packet.ReactionRejected :=
+      ChildOf(Node, 'urn:ietf:params:xml:ns:xmpp-stanzas', 'not-acceptable') <> nil;
+    Exit;
+  end;
+  if not ((Packet.Kind = '') or (Packet.Kind = 'chat') or (Packet.Kind = 'normal')) then Exit;
+  Child := Item.FirstChild;
+  Node := nil;
+  while Child <> nil do
+  begin
+    { Barev exchanges live updates over its direct stream. }
+    if Element(Child, 'urn:xmpp:delay', 'delay') then Exit;
+    if Element(Child, ReactionsNS, 'reactions') then
+    begin
+      if Node <> nil then Exit;
+      Node := Child;
+    end;
+    Child := Child.NextSibling;
+  end;
+  if Node = nil then Exit;
+  Target := Attr(TDOMElement(Node), 'id');
+  if not ValidMessageID(Target) then Exit;
+  Child := Node.FirstChild;
+  Count := 0;
+  while Child <> nil do
+  begin
+    if Child.NodeType = ELEMENT_NODE then
+    begin
+      if not Element(Child, ReactionsNS, 'reaction') then Exit;
+      Part := Child.FirstChild;
+      while Part <> nil do
+      begin
+        if not (Part.NodeType in [TEXT_NODE, CDATA_SECTION_NODE]) then Exit;
+        Part := Part.NextSibling;
+      end;
+      Inc(Count);
+      if Count > MaxReactions then Exit;
+      Emoji := UTF8Encode(Child.TextContent);
+      if ValidReaction(Emoji) and (ReactionIndex(Packet.Reactions, Emoji) < 0) then
+      begin
+        SetLength(Packet.Reactions, Length(Packet.Reactions) + 1);
+        Packet.Reactions[High(Packet.Reactions)] := Emoji;
+      end;
+    end else if Trim(Child.NodeValue) <> '' then Exit;
+    Child := Child.NextSibling;
+  end;
+  if (Count = 0) or (Length(Packet.Reactions) > 0) then Packet.ReactionTarget := Target;
+end;
+
 function TBarevStream.Receive(const XML: string; out Packet: TBarevPacket): TStreamEvent;
 var
   Parser: TDOMParser;
@@ -415,6 +475,9 @@ begin
               end;
             seIQ:
               begin
+                Photo := ChildOf(Item, DiscoInfoNS, 'query');
+                Packet.DiscoRequest := (Packet.Kind = 'get') and (Photo <> nil);
+                if Packet.DiscoRequest then Packet.DiscoNode := Attr(Photo, 'node');
                 Card := ChildOf(Item,'vcard-temp','vCard');
                 Packet.HasVCard := Card <> nil;
                 Photo := ChildOf(Card,'vcard-temp','PHOTO');
@@ -445,7 +508,11 @@ begin
             Node := Node.NextSibling;
           end;
           if Packet.Handled and (Packet.Body = '[Image]') then Packet.Body := '';
-          if Result = seMessage then ReadMessageLinks(Item, FLocal, FPeer, Packet);
+           if Result = seMessage then
+           begin
+             ReadMessageLinks(Item, FLocal, FPeer, Packet);
+             if Authenticated then ReadReactions(Item, Packet);
+           end;
         end;
     else
       Expect(False);

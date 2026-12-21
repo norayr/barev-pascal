@@ -42,7 +42,7 @@ type
     FOnBuddyStatus: TBuddyStatusEvent;
     FOnImageReceived, FOnAvatar: TMessageReceivedEvent;
     FOnMessageReceived: TMessageReceivedEvent;
-    FOnChatReceived: TChatReceivedEvent;
+    FOnChatReceived, FOnReactionReceived: TChatReceivedEvent;
     FOnConnectionState: TConnectionStateEvent;
     FOnLog: TLogEvent;
 
@@ -131,6 +131,7 @@ type
     property OnAvatar: TMessageReceivedEvent read FOnAvatar write FOnAvatar;
     property OnMessageReceived: TMessageReceivedEvent read FOnMessageReceived write FOnMessageReceived;
     property OnChatReceived: TChatReceivedEvent read FOnChatReceived write FOnChatReceived;
+    property OnReactionReceived: TChatReceivedEvent read FOnReactionReceived write FOnReactionReceived;
     property OnConnectionState: TConnectionStateEvent read FOnConnectionState write FOnConnectionState;
     property OnLog: TLogEvent read FOnLog write FOnLog;
     property FileTransfer: TBarevFTManager read FFileTransfer;
@@ -444,6 +445,15 @@ var
 begin
   if Packet.Handled then Exit;
   Conn := Buddy.Connection;
+  if Packet.DiscoRequest and Assigned(FOnReactionReceived) and Conn.Stream.Authenticated then
+  begin
+    if ValidMessageID(Packet.ID) then
+    begin
+      Data := BuildReactionDisco(FMyJID, Buddy.JID, Packet.ID, Packet.DiscoNode);
+      if Data <> '' then SendToBuddy(Buddy, Data);
+    end;
+    Exit;
+  end;
   if (Packet.ID <> '') and (Packet.ID = Conn.AvatarID) and
     ((Packet.Kind = 'result') or (Packet.Kind = 'error')) then
   begin
@@ -730,6 +740,8 @@ end;
 
 procedure TBarevClient.HandleMessage(Buddy: TBarevBuddy; const Packet: TBarevPacket);
 begin
+  if Assigned(FOnReactionReceived) and ((Packet.ReactionTarget <> '') or Packet.ReactionRejected) then
+    FOnReactionReceived(Buddy, Packet);
   if Packet.Kind = 'error' then Exit;
   if Packet.Body <> '' then
   begin
@@ -1089,6 +1101,8 @@ begin
   if Status <> bsOffline then
   begin
     AvatarUpdate := FAvatarManager.GenerateAvatarUpdate;
+    if Assigned(FOnReactionReceived) and Buddy.Connection.Stream.Authenticated then
+      AvatarUpdate := AvatarUpdate + BuildReactionCapabilities;
     InsertPos := Pos('</presence>', PresenceXML);
     if InsertPos > 0 then
       Insert(AvatarUpdate, PresenceXML, InsertPos);

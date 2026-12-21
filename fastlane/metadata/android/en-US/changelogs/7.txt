@@ -1,0 +1,1 @@
+Long-press a message in a direct chat and choose React. Pick a monochrome emoji to add it below the message, or pick it again to remove it. Reactions sync with clients that support XEP-0444.

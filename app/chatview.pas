@@ -11,7 +11,7 @@ uses UnicodeDUCET, FPWideString, Classes, SysUtils, DateUtils, Math, CastleWindo
   CastleUnicode, CastleUriUtils, CastleGLUtils, CastleRenderContext,
   CastleInternalRichText, CastleRectangles, BarevNet, BarevAddress, BarevTypes,
   BarevTLS, BarevStore, BarevSession, BarevPictures, BarevDirect, BarevQR,
-  BarevQRCode, BarevQRDecode, BarevReply, CastleImages
+  BarevQRCode, BarevQRDecode, BarevReply, BarevReactions, CastleImages
   {$ifdef android}, CastleMessaging, CastleStringUtils, BarevAndroidSession{$endif};
 
 const
@@ -27,6 +27,11 @@ const
   DraftLineSpacing = 3;
   MenuItemWidth = 82;
   MenuHeight = 44;
+  PickerAction = 2000000;
+  PickerColumns = 6;
+  PickerRows = 2;
+  QuickReactions: array[0..PickerColumns*PickerRows-1] of string =
+    ('👍', '❤️', '😂', '😮', '😢', '🎉', '👎', '🔥', '👀', '🙏', '😄', '😡');
 
 type
   TBarevEdit = class(TCastleEdit)
@@ -58,6 +63,7 @@ type
     Body: string;
     ReplyID: Int64;
     Outgoing: Boolean;
+    Mine: TReactions;
   end;
 
   TPage = (pgSetup, pgContacts, pgIdentity, pgAdd, pgScan, pgVerify, pgRemove,
@@ -72,7 +78,7 @@ type
     acRestoreBackup, acSaveBackup, acImportBackup, acShowQR, acSaveQR,
     acCopyQR, acScan, acScanCamera, acScanImage, acSendPicture, acCancelPicture,
     acSavePicture, acCopyInput, acPasteInput, acPasteAddress, acPasteKey,
-    acReply, acCopyMessage, acCancelReply);
+    acReply, acCopyMessage, acCancelReply, acReact);
   TChatView = class(TCastleView)
   private
     Store: TBarevStore;
@@ -93,7 +99,9 @@ type
     HoldStart: TVector2;
     HoldTime: QWord;
     EditMenu: TCastleRectangleControl;
-    MenuCopy, MenuPaste, MenuReply, MenuCopyMessage: TCastleButton;
+    MenuCopy, MenuPaste, MenuReply, MenuCopyMessage, MenuReact: TCastleButton;
+    Picker: array[Low(QuickReactions)..High(QuickReactions)] of TCastleButton;
+    MenuReactions: TReactions;
     MenuTarget: TCastleEdit;
     MenuBody, MenuAuthor, DraftReplyBody, DraftReplyAuthor: string;
     MenuReplyID, DraftReplyID: Int64;
@@ -146,6 +154,10 @@ type
     procedure CreateEditMenu;
     procedure ShowEditMenu(E: TCastleEdit);
     procedure ShowMessageMenu(Bubble: TBarevBubble; const Position: TVector2);
+    procedure ShowReactionPicker;
+    procedure ToggleReaction(const Emoji: string);
+    function DrawReactionBadges(Host: TCastleUserInterface; const Msg: TChatMessage;
+      BubbleX, BubbleWidth, Y: Single): Single;
     procedure HideEditMenu;
     procedure EditChanged(Sender: TObject);
     procedure RequestPaste(E: TCastleEdit);
@@ -184,6 +196,7 @@ type
 
 var
   Window: TCastleWindow;
+  ReactionFont: TCastleFont;
 
 function ShortText(const S: string; Limit: Integer): string;
 begin
@@ -858,6 +871,7 @@ begin
 end;
 
 procedure TChatView.CreateEditMenu;
+var I: Integer;
 begin
   if EditMenu <> nil then Exit;
   EditMenu := Panel(Self,0,0,MenuItemWidth*2,MenuHeight,Teal);
@@ -865,17 +879,77 @@ begin
   MenuPaste := Button(EditMenu,0,0,MenuItemWidth,MenuHeight,'Paste',Ord(acPasteInput));
   MenuReply := Button(EditMenu,0,0,MenuItemWidth,MenuHeight,'Reply',Ord(acReply));
   MenuCopyMessage := Button(EditMenu,MenuItemWidth,0,MenuItemWidth,MenuHeight,'Copy',Ord(acCopyMessage));
+  MenuReact := Button(EditMenu,0,0,MenuItemWidth,MenuHeight,'React',Ord(acReact));
+  for I := Low(Picker) to High(Picker) do
+  begin
+    Picker[I] := Button(EditMenu,0,0,44,MenuHeight,StringCopy(QuickReactions[I],1,1),PickerAction+I);
+    Picker[I].CustomFont := ReactionFont;
+    Picker[I].FontSize := 24;
+    Picker[I].Exists := False;
+  end;
+end;
+
+procedure TChatView.ShowReactionPicker;
+var I: Integer; Cell: Single;
+begin
+  MenuReact.Exists := False;
+  MenuReply.Exists := False;
+  MenuCopyMessage.Exists := False;
+  EditMenu.Width := Min(W-8, PickerColumns*48);
+  EditMenu.Height := MenuHeight*PickerRows;
+  EditMenu.Translation := Vector2(EnsureRange(EditMenu.Translation.X,4,W-EditMenu.Width-4),
+    Min(EditMenu.Translation.Y,ContentTop-EditMenu.Height));
+  Cell := EditMenu.Width/PickerColumns;
+  for I := Low(Picker) to High(Picker) do
+  begin
+    Picker[I].Width := Cell;
+    Picker[I].Translation := Vector2((I mod PickerColumns)*Cell,
+      (PickerRows-1-I div PickerColumns)*MenuHeight);
+    if ReactionIndex(MenuReactions, QuickReactions[I]) >= 0 then
+    begin
+      Picker[I].CustomColorNormal := Mint;
+      Picker[I].CustomColorFocused := Mint;
+      Picker[I].CustomTextColor := Teal;
+    end else
+    begin
+      Picker[I].CustomColorNormal := Teal;
+      Picker[I].CustomColorFocused := Teal;
+      Picker[I].CustomTextColor := White;
+    end;
+    Picker[I].Exists := True;
+  end;
+end;
+
+procedure TChatView.ToggleReaction(const Emoji: string);
+begin
+  if (Session = nil) or (MenuReplyID = 0) then Exit;
+  Notice := '';
+  Session.Acquire;
+  try
+    try
+      Session.ToggleReaction(Peer, MenuReplyID, Emoji);
+    except
+      on E: EBarevStore do Notice := E.Message;
+    end;
+  finally
+    Session.Release;
+  end;
+  Dirty := True;
 end;
 
 procedure TChatView.ShowEditMenu(E: TCastleEdit);
 var
   X, Y: Single;
+  B: TCastleButton;
 begin
   CreateEditMenu;
   MenuBody := '';
   MenuTarget := E;
   MenuReply.Exists := False;
+  MenuReact.Exists := False;
   MenuCopyMessage.Exists := False;
+  for B in Picker do B.Exists := False;
+  EditMenu.Height := MenuHeight;
   MenuPaste.Exists := True;
   MenuCopy.Exists := (E.PasswordChar = #0) and (E.Text <> '');
   if MenuCopy.Exists then EditMenu.Width := 2*MenuItemWidth
@@ -891,17 +965,23 @@ procedure TChatView.ShowMessageMenu(Bubble: TBarevBubble; const Position: TVecto
 var
   P: TVector2;
   X, Y: Single;
+  B: TCastleButton;
 begin
   CreateEditMenu;
   MenuTarget := nil;
   MenuBody := Bubble.Body;
   MenuReplyID := Bubble.ReplyID;
+  MenuReactions := Bubble.Mine;
   if Bubble.Outgoing then MenuAuthor := Store.JID else MenuAuthor := Peer;
   MenuCopy.Exists := False;
   MenuPaste.Exists := False;
+  for B in Picker do B.Exists := False;
+  EditMenu.Height := MenuHeight;
   MenuReply.Exists := MenuReplyID <> 0;
+  MenuReact.Exists := MenuReply.Exists;
   MenuCopyMessage.Exists := True;
-  if MenuReply.Exists then EditMenu.Width := 2*MenuItemWidth else EditMenu.Width := MenuItemWidth;
+  if MenuReact.Exists then EditMenu.Width := 3*MenuItemWidth else EditMenu.Width := MenuItemWidth;
+  MenuReact.Translation := Vector2(MenuItemWidth,0);
   MenuCopyMessage.Translation := Vector2(EditMenu.Width-MenuItemWidth,0);
   P := ContainerToLocalPosition(Position);
   X := EnsureRange(P.X-EditMenu.Width/2,4,W-EditMenu.Width-4);
@@ -918,6 +998,7 @@ begin
   MenuBody := '';
   MenuAuthor := '';
   MenuReplyID := 0;
+  MenuReactions := nil;
   if EditMenu <> nil then EditMenu.Exists := False;
 end;
 
@@ -1192,6 +1273,17 @@ var
   Action: Integer;
 begin
   Action := TCastleButton(Sender).Tag;
+  if Action = Ord(acReact) then
+  begin
+    ShowReactionPicker;
+    Exit;
+  end;
+  if (Action >= PickerAction) and (Action < PickerAction+Length(QuickReactions)) then
+  begin
+    ToggleReaction(QuickReactions[Action-PickerAction]);
+    HideEditMenu;
+    Exit;
+  end;
   case Action of
     Ord(acCopyInput): CopyText(MenuTarget.Text);
     Ord(acPasteInput): RequestPaste(MenuTarget);
@@ -1567,6 +1659,68 @@ begin
   end;
 end;
 
+function ReactionGlyph(const Emoji: string): string;
+begin
+  Result := StringCopy(Emoji,1,1);
+end;
+
+function TChatView.DrawReactionBadges(Host: TCastleUserInterface; const Msg: TChatMessage;
+  BubbleX, BubbleWidth, Y: Single): Single;
+const
+  BadgeWidth = 45;
+  BadgeHeight = 26;
+var
+  Emojis: TReactions;
+  Emoji: string;
+  I, N, Capacity, HiddenCount, Slots: Integer;
+  X: Single;
+  Mine, Both: Boolean;
+  Badge: TCastleRectangleControl;
+  Bg, Fg: TCastleColor;
+begin
+  if (Length(Msg.Mine) = 0) and (Length(Msg.Theirs) = 0) then Exit(0);
+  Emojis := Copy(Msg.Mine);
+  for Emoji in Msg.Theirs do
+    if ReactionIndex(Emojis, Emoji) < 0 then
+    begin
+      SetLength(Emojis, Length(Emojis)+1);
+      Emojis[High(Emojis)] := Emoji;
+    end;
+  Capacity := Trunc((W*0.79-24)/BadgeWidth);
+  if Capacity < 1 then Capacity := 1;
+  N := Length(Emojis);
+  HiddenCount := 0;
+  if N > Capacity then
+  begin
+    N := Capacity - 1;
+    HiddenCount := Length(Emojis) - N;
+  end;
+  Slots := N + Ord(HiddenCount > 0);
+  if Msg.Outgoing then X := BubbleX + BubbleWidth - Slots*BadgeWidth + 3
+  else X := BubbleX;
+  X := EnsureRange(X,14,W-14-Slots*BadgeWidth);
+  for I := 0 to N-1 do
+  begin
+    Emoji := Emojis[I];
+    Mine := ReactionIndex(Msg.Mine, Emoji) >= 0;
+    Both := Mine and (ReactionIndex(Msg.Theirs, Emoji) >= 0);
+    if Mine then begin Bg := Teal; Fg := White; end
+    else begin Bg := White; Fg := Ink; end;
+    Badge := Panel(Host,X+I*BadgeWidth,Y,BadgeWidth-3,BadgeHeight,Bg);
+    if Both then
+    begin
+      TextAt(Badge,5,4,19,ReactionGlyph(Emoji),Fg).CustomFont := ReactionFont;
+      TextAt(Badge,27,6,13,'2',Fg);
+    end else TextAt(Badge,11,4,19,ReactionGlyph(Emoji),Fg).CustomFont := ReactionFont;
+  end;
+  if HiddenCount > 0 then
+  begin
+    Badge := Panel(Host,X+N*BadgeWidth,Y,BadgeWidth-3,BadgeHeight,White);
+    TextAt(Badge,8,6,13,'+'+IntToStr(HiddenCount),Muted);
+  end;
+  Result := BadgeHeight + 4;
+end;
+
 procedure TChatView.DrawChat;
 var
   Messages: THistory;
@@ -1636,6 +1790,17 @@ begin
   end;
   if Length(Messages) = 0 then
     TextAt(Area.ScrollArea,20,Y+14,14,'Messages wait here until you both connect.',Muted).MaxWidth := W-40;
+  Caption := ReactionFont.LoadCharacters;
+  for Msg in Messages do
+  begin
+    for Original in Msg.Mine do
+      if (Length(Caption) < 2048) and (Pos(ReactionGlyph(Original),Caption) = 0) then
+        Caption := Caption + ReactionGlyph(Original);
+    for Original in Msg.Theirs do
+      if (Length(Caption) < 2048) and (Pos(ReactionGlyph(Original),Caption) = 0) then
+        Caption := Caption + ReactionGlyph(Original);
+  end;
+  ReactionFont.LoadCharacters := Caption;
   ImageIndex := 0;
   FileIndex := 0;
   for Msg in Messages do
@@ -1647,6 +1812,7 @@ begin
     begin
       Bubble.Body := Msg.Body;
       Bubble.Outgoing := Msg.Outgoing;
+      Bubble.Mine := Msg.Mine;
       if Msg.WireID <> '' then Bubble.ReplyID := Msg.ID;
       Bubble.OnPress := @BeginHold;
     end;
@@ -1701,6 +1867,7 @@ begin
     end;
     Bubble.Width := BW;
     Bubble.Height := BH;
+    Y := Y + DrawReactionBadges(Area.ScrollArea, Msg, X, BW, Y);
     Bubble.Translation := Vector2(X,Y);
     Y := Y + BH + 9;
   end;
@@ -2023,6 +2190,11 @@ end;
 
 function TChatView.Press(const Event: TInputPressRelease): Boolean;
 begin
+  if Event.IsKey(keyEscape) and (EditMenu <> nil) and EditMenu.Exists then
+  begin
+    HideEditMenu;
+    Exit(True);
+  end;
   if Event.IsKey(keyEscape) and
     (Page in [pgChat,pgIdentity,pgAdd,pgScan,pgVerify,pgRemove,pgPicture,
       pgBackup,pgRestore,pgQR,pgPreview]) then
@@ -2041,7 +2213,7 @@ end;
 procedure Initialize;
 var
   Font: TCastleFont;
-  S: string;
+  S, Emoji: string;
   I: Integer;
 begin
   SetMultiByteConversionCodePage(CP_UTF8);
@@ -2053,6 +2225,13 @@ begin
   Font.LoadCharacters := S;
   Font.Url := 'castle-data:/DejaVuSans.ttf';
   Window.Container.DefaultFont := Font;
+  ReactionFont := TCastleFont.Create(Application);
+  ReactionFont.OptimalSize := 48;
+  ReactionFont.LoadBasicCharacters := False;
+  S := '';
+  for Emoji in QuickReactions do S := S + ReactionGlyph(Emoji);
+  ReactionFont.LoadCharacters := S;
+  ReactionFont.Url := 'castle-data:/NotoEmoji-Regular.ttf';
   Window.Container.UIScaling := usExplicitScale;
   Window.Container.View := TChatView.Create(Application);
 end;

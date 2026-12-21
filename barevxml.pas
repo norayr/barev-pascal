@@ -10,7 +10,10 @@ unit BarevXML;
 interface
 
 uses
-  Classes, SysUtils, BarevTypes, BarevReply;
+  Classes, SysUtils, BarevTypes, BarevReply, BarevReactions;
+
+const
+  DiscoInfoNS = 'http://jabber.org/protocol/disco#info';
 
 type
   { Simple XML node representation }
@@ -50,6 +53,9 @@ function BuildOfflinePresence(const ToJID: string = ''): string;
 function BuildMessage(const FromJID, ToJID, Body: string): string;
 function BuildChatMessage(const FromJID, ToJID, Body, WireID: string;
   const Reply: TReplyReference): string;
+function BuildReactions(const FromJID, ToJID, ID, Target: string; const Emojis: TReactions): string;
+function BuildReactionCapabilities: string;
+function BuildReactionDisco(const FromJID, ToJID, ID, Node: string): string;
 
 { Ping/Pong functions }
 function BuildPing(const FromJID, ToJID, PingID: string): string;
@@ -80,7 +86,48 @@ function MakeAttributes(const Names, Values: array of string): TXMLAttributeArra
 implementation
 
 uses
-  StrUtils;
+  StrUtils, SHA1, Base64;
+
+const
+  CapsNS = 'http://jabber.org/protocol/caps';
+  CapsNode = 'https://github.com/norayr/barev-pascal';
+
+function ReactionCapsVersion: string;
+var Digest: TSHA1Digest; Bytes: string;
+begin
+  Digest := SHA1String('client/pc//Barev<' + CapsNS + '<' + DiscoInfoNS + '<' +
+    ReactionsNS + '<');
+  SetString(Bytes, PChar(@Digest[0]), SizeOf(Digest));
+  Result := EncodeStringBase64(Bytes);
+end;
+
+function BuildReactionCapabilities: string;
+begin
+  Result := '<c xmlns="' + CapsNS + '" hash="sha-1" node="' + CapsNode +
+    '" ver="' + ReactionCapsVersion + '"/>';
+end;
+
+function BuildReactionDisco(const FromJID, ToJID, ID, Node: string): string;
+begin
+  if (Node <> '') and (Node <> CapsNode + '#' + ReactionCapsVersion) then Exit('');
+  Result := '<iq type="result" from="' + XMLEscape(FromJID) +
+    '" to="' + XMLEscape(ToJID) + '" id="' + XMLEscape(ID) +
+    '"><query xmlns="' + DiscoInfoNS + '"';
+  if Node <> '' then Result := Result + ' node="' + XMLEscape(Node) + '"';
+  Result := Result + '><identity category="client" type="pc" name="Barev"/>' +
+    '<feature var="' + DiscoInfoNS + '"/><feature var="' + CapsNS + '"/>' +
+    '<feature var="' + ReactionsNS + '"/></query></iq>';
+end;
+
+function BuildReactions(const FromJID, ToJID, ID, Target: string; const Emojis: TReactions): string;
+var Emoji: string;
+begin
+  Result := '<message type="chat" from="' + XMLEscape(FromJID) +
+    '" to="' + XMLEscape(ToJID) + '" id="' + XMLEscape(ID) +
+    '"><reactions xmlns="' + ReactionsNS + '" id="' + XMLEscape(Target) + '">';
+  for Emoji in Emojis do Result := Result + '<reaction>' + XMLEscape(Emoji) + '</reaction>';
+  Result := Result + '</reactions><store xmlns="urn:xmpp:hints"/></message>';
+end;
 
 { TXMLBuilder }
 

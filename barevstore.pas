@@ -4,7 +4,7 @@ unit BarevStore;
 
 interface
 
-uses SysUtils, SQLite3Conn, SQLDB, BarevTLS, Barev, BarevReply;
+uses SysUtils, SQLite3Conn, SQLDB, BarevTLS, Barev, BarevReply, BarevReactions;
 
 type
   EBarevStore = class(Exception);
@@ -19,9 +19,14 @@ type
     ID, Stamp: Int64;
     Body, Thumbnail, FilePath, WireID: string;
     Reply: TReplyReference;
+    Mine, Theirs: TReactions;
     Outgoing, Pending, Failed: Boolean;
   end;
   THistory = array of TChatMessage;
+  TPendingReaction = record
+    ID: Int64;
+    Target, StanzaID, Data: string;
+  end;
 
   { A private profile has one local identity. All access is serialized by
     the session, including calls from the network thread. }
@@ -36,6 +41,7 @@ type
     FPort: Word;
     procedure Query(const SQL: string; const Peer: string = '');
     procedure Finish;
+    function ReactionMessage(const Peer, WireID: string): Int64;
     procedure OpenDatabase;
     procedure CloseDatabase;
     procedure LoadAccount(out Seed: TBarevKey);
@@ -60,6 +66,12 @@ type
     procedure Enqueue(const Peer, Body: string; ReplyTo: Int64 = 0);
     procedure Receive(const Peer, Body: string);
     procedure ReceiveChat(const Peer, Body, WireID: string; const Reply: TReplyReference);
+    procedure ToggleReaction(const Peer: string; ID: Int64; const Emoji: string);
+    function ReceiveReactions(const Peer, WireID: string; const Emojis: TReactions): Boolean;
+    function NextReaction(const Peer: string; out Pending: TPendingReaction): Boolean;
+    procedure ReactionQueued(const Pending: TPendingReaction);
+    procedure ReactionWritten(const Pending: TPendingReaction);
+    function RejectReaction(const Peer, StanzaID: string): Boolean;
     procedure ReceiveFile(const Peer, Name, FilePath: string);
     property FileDir: string read FFileDir;
     procedure Picture(const Peer, Data: string; Outgoing: Boolean);
@@ -449,6 +461,11 @@ begin
   DB.ExecuteDirect('create table if not exists message_links (id integer primary key, '+
     'wire_id text not null, reply_to text not null, reply_author text not null, reply_preview text not null)');
   DB.ExecuteDirect('create index if not exists message_wire_id on message_links(wire_id) where wire_id<>''''');
+  DB.ExecuteDirect('create table if not exists message_reactions (id integer primary key, '+
+    'mine text not null default '''', theirs text not null default '''', pending integer not null default 0, '+
+    'local_id text not null default '''', sent_id text not null default '''', '+
+    'sent_set text not null default '''', previous_set text not null default '''')');
+  DB.ExecuteDirect('create index if not exists pending_reactions on message_reactions(id) where pending=1');
   Tx.Commit;
   try
     LoadAccount(Seed);
@@ -1020,6 +1037,153 @@ begin
   AddMessage(Peer, Body, False, '', '', '', WireID, Reply.ID, Reply.Author);
 end;
 
+function TBarevStore.ReactionMessage(const Peer, WireID: string): Int64;
+begin
+  Result := 0;
+  if not ValidMessageID(WireID) then Exit;
+  try
+    Query('select m.id from message_links l join messages m on m.id=l.id '+
+      'where m.jid=:jid and l.wire_id<>'''' and l.wire_id=:wire limit 2', Peer);
+    Q.ParamByName('wire').AsUnicodeString := UTF8Decode(WireID);
+    Q.Open;
+    if Q.EOF then Exit;
+    Result := Q.Fields[0].AsLargeInt;
+    Q.Next;
+    if not Q.EOF then Result := 0;
+  finally
+    Finish;
+  end;
+end;
+
+procedure TBarevStore.ToggleReaction(const Peer: string; ID: Int64; const Emoji: string);
+var
+  G: TGUID;
+  WireID: string;
+  Emojis: TReactions;
+  I, N: Integer;
+begin
+  Check(ValidReaction(Emoji), 'Choose one emoji');
+  try
+    Query('select l.wire_id,r.mine from messages m join message_links l on l.id=m.id '+
+      'left join message_reactions r on r.id=m.id where m.jid=:jid and m.id=:id', Peer);
+    Q.ParamByName('id').AsLargeInt := ID;
+    Q.Open;
+    Check(not Q.EOF, 'Message unavailable');
+    WireID := Q.Fields[0].AsString;
+    Emojis := DecodeReactions(Q.Fields[1].AsString);
+  finally
+    Finish;
+  end;
+  Check((ID > 0) and (ReactionMessage(Peer, WireID) = ID), 'Message has no unique reaction ID');
+  N := Length(Emojis);
+  I := ReactionIndex(Emojis, Emoji);
+  if I >= 0 then
+  begin
+    for I := I to N-2 do Emojis[I] := Emojis[I+1];
+    SetLength(Emojis, N-1);
+  end else
+  begin
+    Check(N < MaxReactions, 'Too many reactions');
+    SetLength(Emojis, N+1);
+    Emojis[N] := Emoji;
+  end;
+  Check(CreateGUID(G) = 0, 'Cannot create a reaction ID');
+  try
+    Query('insert into message_reactions (id,mine,pending,local_id) values(:id,:emoji,1,:token) '+
+      'on conflict(id) do update set mine=excluded.mine,pending=1,local_id=excluded.local_id');
+    Q.ParamByName('id').AsLargeInt := ID;
+    Q.ParamByName('emoji').AsUnicodeString := UTF8Decode(EncodeReactions(Emojis));
+    Q.ParamByName('token').AsString := Copy(GUIDToString(G), 2, 36);
+    Q.ExecSQL;
+    Tx.Commit;
+  finally
+    Finish;
+  end;
+end;
+
+function TBarevStore.ReceiveReactions(const Peer, WireID: string; const Emojis: TReactions): Boolean;
+var ID: Int64;
+begin
+  ID := ReactionMessage(Peer, WireID);
+  if ID = 0 then Exit(False);
+  try
+    Query('insert into message_reactions (id,theirs) values(:id,:emoji) '+
+      'on conflict(id) do update set theirs=excluded.theirs where theirs<>excluded.theirs');
+    Q.ParamByName('id').AsLargeInt := ID;
+    Q.ParamByName('emoji').AsUnicodeString := UTF8Decode(EncodeReactions(Emojis));
+    Q.ExecSQL;
+    Result := Q.RowsAffected > 0;
+    Tx.Commit;
+  finally
+    Finish;
+  end;
+end;
+
+function TBarevStore.NextReaction(const Peer: string; out Pending: TPendingReaction): Boolean;
+begin
+  Pending := Default(TPendingReaction);
+  try
+    Query('select r.id,l.wire_id,r.local_id,r.mine from message_reactions r '+
+      'join messages m on m.id=r.id join message_links l on l.id=r.id '+
+      'where r.pending=1 and m.pending=0 and m.jid=:jid order by r.id limit 1', Peer);
+    Q.Open;
+    Result := not Q.EOF;
+    if Result then
+    begin
+      Pending.ID := Q.Fields[0].AsLargeInt;
+      Pending.Target := Q.Fields[1].AsString;
+      Pending.StanzaID := Q.Fields[2].AsString;
+      Pending.Data := Q.Fields[3].AsString;
+    end;
+  finally
+    Finish;
+  end;
+end;
+
+procedure TBarevStore.ReactionQueued(const Pending: TPendingReaction);
+begin
+  try
+    Query('update message_reactions set previous_set=sent_set,sent_set=:emoji,sent_id=:token '+
+      'where id=:id and sent_id<>:token');
+    Q.ParamByName('id').AsLargeInt := Pending.ID;
+    Q.ParamByName('token').AsString := Pending.StanzaID;
+    Q.ParamByName('emoji').AsUnicodeString := UTF8Decode(Pending.Data);
+    Q.ExecSQL;
+    Tx.Commit;
+  finally
+    Finish;
+  end;
+end;
+
+procedure TBarevStore.ReactionWritten(const Pending: TPendingReaction);
+begin
+  try
+    Query('update message_reactions set pending=0 where id=:id and local_id=:token');
+    Q.ParamByName('id').AsLargeInt := Pending.ID;
+    Q.ParamByName('token').AsString := Pending.StanzaID;
+    Q.ExecSQL;
+    Tx.Commit;
+  finally
+    Finish;
+  end;
+end;
+
+function TBarevStore.RejectReaction(const Peer, StanzaID: string): Boolean;
+begin
+  if not ValidMessageID(StanzaID) then Exit(False);
+  try
+    Query('update message_reactions set mine=case when local_id=sent_id then previous_set else mine end,'+
+      'pending=case when local_id=sent_id then 0 else pending end,sent_set=previous_set,sent_id='''' '+
+      'where sent_id=:token and id in (select id from messages where jid=:jid)', Peer);
+    Q.ParamByName('token').AsUnicodeString := UTF8Decode(StanzaID);
+    Q.ExecSQL;
+    Result := Q.RowsAffected > 0;
+    Tx.Commit;
+  finally
+    Finish;
+  end;
+end;
+
 function TBarevStore.ReplySource(const Peer: string; const Reply: TReplyReference;
   out Body, Author: string): Boolean;
 begin
@@ -1062,10 +1226,11 @@ var
 begin
   Result := nil;
   try
-    Query('select m.id,stamp,body,outgoing,pending,p.thumb,p.failed,f.token,'+
-      'l.wire_id,l.reply_to,l.reply_author from messages m '+
+    Query('select m.id,m.stamp,m.body,m.outgoing,m.pending,p.thumb,p.failed,f.token,'+
+      'l.wire_id,l.reply_to,l.reply_author,r.mine,r.theirs from messages m '+
       'left join pictures p on p.id=m.id left join received_files f on f.id=m.id '+
-      'left join message_links l on l.id=m.id where jid=:jid and m.id<:before order by m.id desc limit 40', Peer);
+      'left join message_links l on l.id=m.id left join message_reactions r on r.id=m.id '+
+      'where jid=:jid and m.id<:before order by m.id desc limit 40', Peer);
     if Before = 0 then Before := High(Int64);
     Q.ParamByName('before').AsLargeInt := Before;
     Q.Open;
@@ -1086,6 +1251,8 @@ begin
       Result[N].WireID := Q.Fields[8].AsString;
       Result[N].Reply.ID := Q.Fields[9].AsString;
       Result[N].Reply.Author := Q.Fields[10].AsString;
+      Result[N].Mine := DecodeReactions(Q.Fields[11].AsString);
+      Result[N].Theirs := DecodeReactions(Q.Fields[12].AsString);
       Q.Next;
     end;
   finally

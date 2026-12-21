@@ -4,7 +4,7 @@ unit BarevSession;
 
 interface
 
-uses Classes, SysUtils, Barev, BarevTypes, BarevStore, BarevDirect, BarevStream;
+uses Classes, SysUtils, Barev, BarevTypes, BarevStore, BarevDirect, BarevStream, BarevReactions;
 
 type
   TBarevAllowNetwork = function: Boolean;
@@ -20,6 +20,8 @@ type
     Flights: array of record
       ID: Int64;
       CheckQueue: Boolean;
+      CheckReactions: Boolean;
+      Reaction: TPendingReaction;
       Image: Boolean;
       Offer: Integer;
       Progress: Integer;
@@ -29,6 +31,7 @@ type
     FAllowNetwork: TBarevAllowNetwork;
     procedure Received(Buddy: TBarevBuddy; const Body: string);
     procedure ReceivedChat(Buddy: TBarevBuddy; const Packet: TBarevPacket);
+    procedure ReceivedReaction(Buddy: TBarevBuddy; const Packet: TBarevPacket);
     procedure ReceivedImage(Buddy: TBarevBuddy; const Data: string);
     procedure AvatarChanged(Buddy: TBarevBuddy; const Data: string);
     procedure Presence(Buddy: TBarevBuddy; OldStatus, NewStatus: TBuddyStatus);
@@ -46,6 +49,7 @@ type
     procedure Acquire;
     procedure Release;
     procedure Send(const Peer, Body: string; ReplyTo: Int64 = 0);
+    procedure ToggleReaction(const Peer: string; ID: Int64; const Emoji: string);
     procedure SendImage(const Peer, Data: string);
     procedure SetAvatar(const Data: string);
     procedure SetStatus(Status: TBuddyStatus; const Message: string = '');
@@ -66,7 +70,7 @@ type
 
 implementation
 
-uses BarevImages, BarevPictures;
+uses BarevImages, BarevPictures, BarevXML;
 
 constructor TBarevSession.Create(Store: TBarevStore; OnIncoming: TNotifyEvent;
   AllowNetwork: TBarevAllowNetwork);
@@ -113,6 +117,15 @@ begin
   if Assigned(FOnIncoming) then FOnIncoming(Self);
 end;
 
+procedure TBarevSession.ReceivedReaction(Buddy: TBarevBuddy; const Packet: TBarevPacket);
+begin
+  if Packet.ReactionRejected then
+  begin
+    if FStore.RejectReaction(Buddy.JID, Packet.ID) then Inc(FRevision);
+  end else if FStore.ReceiveReactions(Buddy.JID, Packet.ReactionTarget, Packet.Reactions) then
+    Inc(FRevision);
+end;
+
 procedure TBarevSession.Changed(Buddy: TBarevBuddy; State: TConnectionState);
 var
   I: Integer;
@@ -128,6 +141,8 @@ begin
         Flights[I].Offer := 0;
         Flights[I].DirectState := dfIdle;
         Flights[I].CheckQueue := State = csAuthenticated;
+        Flights[I].CheckReactions := State = csAuthenticated;
+        Flights[I].Reaction := Default(TPendingReaction);
         Break;
       end;
 end;
@@ -318,6 +333,15 @@ begin
     if Client.GetBuddyByIndex(I).JID = Peer then Flights[I].CheckQueue := True;
 end;
 
+procedure TBarevSession.ToggleReaction(const Peer: string; ID: Int64; const Emoji: string);
+var I: Integer;
+begin
+  FStore.ToggleReaction(Peer, ID, Emoji);
+  Inc(FRevision);
+  for I := 0 to High(Flights) do
+    if Client.GetBuddyByIndex(I).JID = Peer then Flights[I].CheckReactions := True;
+end;
+
 function TBarevSession.Status(const Peer: string): string;
 var
   Buddy: TBarevBuddy;
@@ -344,6 +368,7 @@ var
   I: Integer;
   Buddy: TBarevBuddy;
   Msg: TChatMessage;
+  Reaction: TPendingReaction;
   C: TBarevConnection;
   Data, Name, Path, Problem: string;
   F: TDirectReceiver;
@@ -390,7 +415,7 @@ begin
       Flights[I].Progress := C.Stream.Images.Progress;
       Inc(FRevision);
     end;
-    if not Flights[I].CheckQueue or not C.Stream.OutputEmpty then Continue;
+    if not C.Stream.OutputEmpty then Continue;
     { A successful Queue only copies bytes into memory. Keep the durable
       row pending until all those bytes have passed through the TLS writer. }
     if Flights[I].ID <> 0 then
@@ -399,8 +424,26 @@ begin
       FStore.MarkWritten(Flights[I].ID, Flights[I].Image and (C.Stream.Images.State = imFailed));
       Flights[I].ID := 0;
       Flights[I].Image := False;
+      Flights[I].CheckReactions := True;
       Inc(FRevision);
     end;
+    if Flights[I].Reaction.ID <> 0 then
+    begin
+      FStore.ReactionWritten(Flights[I].Reaction);
+      Flights[I].Reaction := Default(TPendingReaction);
+    end;
+    if Flights[I].CheckReactions then
+    begin
+      if not FStore.NextReaction(Buddy.JID, Reaction) then Flights[I].CheckReactions := False
+      else if C.Stream.Queue(BuildReactions(FStore.JID, Buddy.JID, Reaction.StanzaID,
+        Reaction.Target, DecodeReactions(Reaction.Data))) then
+      begin
+        Flights[I].Reaction := Reaction;
+        FStore.ReactionQueued(Reaction);
+        Continue;
+      end;
+    end;
+    if not Flights[I].CheckQueue then Continue;
     if not FStore.NextPending(Buddy.JID, Msg) then Flights[I].CheckQueue := False
     else
     begin
@@ -451,6 +494,7 @@ begin
             Client := FStore.NewClient;
             SetLength(Flights, Client.GetBuddyCount);
             Client.OnChatReceived := @ReceivedChat;
+            Client.OnReactionReceived := @ReceivedReaction;
             Client.OnImageReceived := @ReceivedImage;
             Client.OnTypingNotification := @RemoteTyping;
             Client.OnBuddyStatus := @Presence;

@@ -42,6 +42,11 @@ Replies use [XEP-0461](https://xmpp.org/extensions/xep-0461.html) with a
 short [XEP-0428](https://xmpp.org/extensions/xep-0428.html) text fallback
 for clients that do not display reply links.
 
+Long-press a message with a shared message ID and choose **React**. Pick
+an emoji to add it, or pick it again to remove it. Reactions appear below
+the message and are shared in direct chats using
+[XEP-0444](https://xmpp.org/extensions/xep-0444.html).
+
 If Barev shows **Offline · No Yggdrasil address**, start Yggdrasil and
 connect its VPN on Android. Barev checks again automatically.
 
@@ -146,7 +151,9 @@ The packaging script temporarily links the mobile service into the
 engine's writable Android services directory. The Android application ID is
 `am.norayr.barev`; its current launcher label is **Barev**. The preview uses
 Android debug signing and supports ARMv7 and ARM64 from Android 7 (API 24).
-The bundled DejaVu Sans license is in `app/data/DejaVu-LICENSE.txt`.
+The bundled fonts have separate licenses:
+`app/data/DejaVu-LICENSE.txt` for DejaVu Sans and
+`app/data/NotoEmoji-LICENSE.txt` for Noto Emoji.
 
 #### Moving from `am.norayr.barev.preview`
 
@@ -198,7 +205,7 @@ outside the repository. By default, `build/android-play.sh` reads them from
 different private key location.
 
 ```sh
-bash build/android-play.sh build/android 0.6 6
+bash build/android-play.sh build/android 0.7 7
 ```
 
 The version and version code must match `app/CastleEngineManifest.xml`. The

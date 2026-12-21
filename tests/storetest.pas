@@ -3,7 +3,7 @@ program StoreTest;
 {$mode objfpc}{$H+}
 
 uses UnicodeDUCET, FPWideString, SysUtils, SQLite3Conn, SQLDB, Barev, BarevStore,
-  BarevTLS, BarevAddress, BarevReply;
+  BarevTLS, BarevAddress, BarevReply, BarevReactions;
 
 const
   Peer = 'Aram@200::2';
@@ -25,6 +25,7 @@ var
   DB: TSQLite3Connection;
   Rejected: Boolean;
   Ref: TReplyReference;
+  Pending, Superseded: TPendingReaction;
 begin
   SetMultiByteConversionCodePage(CP_UTF8);
   Directory := GetTempFileName;
@@ -78,6 +79,27 @@ begin
     Store.MarkWritten(M.ID);
     Store.MarkRead(Peer);
     Require(not Store.NextPending(Peer, M) and (Store.Contacts[0].Unread = 0));
+    Require(not Store.ReceiveReactions('Other@200::3', Ref.ID, DecodeReactions('😄')));
+    Require(Store.ReceiveReactions(Peer, Ref.ID, DecodeReactions('😄')));
+    Store.ToggleReaction(Peer, Items[1].ID, '👍');
+    Require(Store.NextReaction(Peer, Pending) and (Pending.Target = Ref.ID));
+    Store.ReactionQueued(Pending);
+    Store.ReactionWritten(Pending);
+    Store.ToggleReaction(Peer, Items[1].ID, '❤️');
+    Require(Store.NextReaction(Peer, Superseded));
+    Store.ReactionQueued(Superseded);
+    Store.ToggleReaction(Peer, Items[1].ID, '🎉');
+    Store.ReactionWritten(Superseded);
+    Require(Store.NextReaction(Peer, Pending) and (Pending.StanzaID <> Superseded.StanzaID));
+    Require(Store.RejectReaction(Peer, Superseded.StanzaID));
+    Store.ReactionQueued(Pending);
+    Store.ReactionWritten(Pending);
+    Require(Store.RejectReaction(Peer, Pending.StanzaID));
+    Items := Store.History(Peer);
+    Require((EncodeReactions(Items[1].Mine) = '👍') and
+      (EncodeReactions(Items[1].Theirs) = '😄') and not Store.NextReaction(Peer, Pending));
+    Store.ReceiveChat(Peer, 'Same wire ID', Ref.ID, Default(TReplyReference));
+    Require(not Store.ReceiveReactions(Peer, Ref.ID, DecodeReactions('🎉')));
     Store.Approve(Peer, B, A, 1401);
     Rejected := False;
     try Store.Approve(Peer, A, A, 1401);

@@ -3,7 +3,7 @@ program SessionTest;
 {$mode objfpc}{$H+}
 
 uses CThreads, UnicodeDUCET, FPWideString, SysUtils, BarevTLS, BarevAddress,
-  BarevTypes, BarevStore, BarevSession, BarevPictures, Base64;
+  BarevTypes, BarevStore, BarevSession, BarevPictures, BarevReactions, Base64;
 
 const
   Greeting = 'Բարեւ, Անի & Արամ!';
@@ -18,7 +18,7 @@ var
   Got, Sent: Boolean;
   History: THistory;
   Photo, SavedAvatar, Original, Author, FirstWireID, ReplyWireID: string;
-  FirstID, ReplyID: Int64;
+  FirstID, ReplyID, AliceFirstID: Int64;
   NetworkEnabled: LongInt = 1;
 
 function NetworkAllowed: Boolean;
@@ -29,6 +29,38 @@ end;
 procedure WithinDeadline;
 begin
   if GetTickCount64 > Deadline then raise Exception.Create('Session timeout');
+end;
+
+function ReadReactions(Store: TBarevStore; const Peer, Target, SetText: string): Boolean;
+var Msg: TChatMessage;
+begin
+  for Msg in Store.History(Peer) do
+    if Msg.WireID = Target then Exit(EncodeReactions(Msg.Theirs) = SetText);
+  Result := False;
+end;
+
+procedure WaitForReactions(Session: TBarevSession; Store: TBarevStore; const Peer, SetText: string);
+var Received: Boolean;
+begin
+  repeat
+    Sleep(40);
+    WithinDeadline;
+    Session.Acquire;
+    try
+      if Session.Error <> '' then raise Exception.Create(Session.Error);
+      Received := ReadReactions(Store, Peer, FirstWireID, SetText);
+    finally
+      Session.Release;
+    end;
+  until Received;
+end;
+
+function MessageID(Store: TBarevStore; const Peer, Wire: string): Int64;
+var Msg: TChatMessage;
+begin
+  for Msg in Store.History(Peer) do
+    if Msg.WireID = Wire then Exit(Msg.ID);
+  raise Exception.Create('Reaction target not found');
 end;
 
 function NewDirectory: string;
@@ -116,6 +148,29 @@ begin
           raise Exception.Create('A reply should only link to its immediate parent');
       finally Bob.Release; end;
     until Got;
+    Deadline := GetTickCount64 + 15000;
+    Bob.Acquire;
+    try
+      Bob.ToggleReaction(A.JID, FirstID, '👍');
+      Bob.ToggleReaction(A.JID, FirstID, '❤️');
+    finally
+      Bob.Release;
+    end;
+    WaitForReactions(Alice, A, B.JID, '👍'#10'❤️');
+    Alice.Acquire;
+    try
+      AliceFirstID := MessageID(A, B.JID, FirstWireID);
+      Alice.ToggleReaction(B.JID, AliceFirstID, '👍');
+    finally
+      Alice.Release;
+    end;
+    WaitForReactions(Bob, B, A.JID, '👍');
+    Bob.Acquire;
+    try Bob.ToggleReaction(A.JID, FirstID, '👍'); finally Bob.Release; end;
+    WaitForReactions(Alice, A, B.JID, '❤️');
+    Bob.Acquire;
+    try Bob.ToggleReaction(A.JID, FirstID, '❤'); finally Bob.Release; end;
+    WaitForReactions(Alice, A, B.JID, '');
     Alice.Acquire;
     try Alice.Typing(B.JID,True); finally Alice.Release; end;
     repeat
@@ -177,6 +232,8 @@ begin
       Bob.Acquire;
       try Got := Got and (Bob.Status(A.JID) = 'Offline'); finally Bob.Release; end;
     until Got;
+    Alice.Acquire;
+    try Alice.ToggleReaction(B.JID, AliceFirstID, '🎉'); finally Alice.Release; end;
     InterlockedExchange(NetworkEnabled, 1);
     repeat
       Sleep(40);
@@ -184,12 +241,13 @@ begin
       Bob.Acquire;
       try Got := Bob.Status(A.JID) = 'Online'; finally Bob.Release; end;
     until Got;
+    WaitForReactions(Bob, B, A.JID, '👍'#10'🎉');
     FreeAndNil(Bob);
     FreeAndNil(B);
     B := TBarevStore.Create(DirB);
     if (B.Avatar(A.JID) <> SavedAvatar) or (B.ImageBytes(History[0].ID) <> Photo) then
       raise Exception.Create('Lost media on reopening profile');
-    WriteLn('Pinned chat, reply, typing, presence, avatar, persisted image and network restart: OK');
+    WriteLn('Pinned chat, replies, reactions, typing, presence, avatar, image and network restart: OK');
   finally
     Alice.Free;
     Bob.Free;
