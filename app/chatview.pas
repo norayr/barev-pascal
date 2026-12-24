@@ -12,7 +12,8 @@ uses UnicodeDUCET, FPWideString, Classes, SysUtils, DateUtils, Math, CastleWindo
   CastleInternalRichText, CastleRectangles, BarevNet, BarevAddress, BarevTypes,
   BarevTLS, BarevStore, BarevSession, BarevPictures, BarevDirect, BarevQR,
   BarevQRCode, BarevQRDecode, BarevReply, BarevReactions, CastleImages
-  {$ifdef android}, CastleMessaging, CastleStringUtils, BarevAndroidSession{$endif};
+  {$ifdef android}, CastleMessaging, CastleStringUtils, BarevAndroidSession
+  {$else}, CastleApplicationProperties{$endif};
 
 const
   Teal: TCastleColor = (X: 0.07; Y: 0.41; Z: 0.40; W: 1);
@@ -189,6 +190,9 @@ type
     procedure Start; override;
     procedure Stop; override;
     procedure Resize; override;
+    {$ifndef android}
+    function AllowSuspendForInput: Boolean; override;
+    {$endif}
     procedure Update(const SecondsPassed: Single; var HandleInput: Boolean); override;
     function PreviewPress(const Event: TInputPressRelease): Boolean; override;
     function Press(const Event: TInputPressRelease): Boolean; override;
@@ -197,6 +201,9 @@ type
 var
   Window: TCastleWindow;
   ReactionFont: TCastleFont;
+  {$ifndef android}
+  FocusedFPS: Single;
+  {$endif}
 
 function ShortText(const S: string; Limit: Integer): string;
 begin
@@ -2147,10 +2154,31 @@ begin
   Dirty := True;
 end;
 
+{$ifndef android}
+function TChatView.AllowSuspendForInput: Boolean;
+begin
+  { Session revisions must be picked up even without keyboard or mouse events. }
+  Result := False;
+end;
+{$endif}
+
 procedure TChatView.Update(const SecondsPassed: Single; var HandleInput: Boolean);
+{$ifndef android}
+const UnfocusedFPS = 10;
+{$endif}
 var
   PreviousScroll: Single;
 begin
+  {$ifndef android}
+  if Window.AutoRedisplay <> Window.Focused then
+  begin
+    Window.AutoRedisplay := Window.Focused;
+    if Window.Focused then ApplicationProperties.LimitFPS := FocusedFPS
+    else if FocusedFPS > 0 then ApplicationProperties.LimitFPS := Min(FocusedFPS, UnfocusedFPS)
+    else ApplicationProperties.LimitFPS := UnfocusedFPS;
+    Window.Invalidate;
+  end;
+  {$endif}
   inherited;
   UpdateHold;
   PreviousScroll := -1;
@@ -2185,6 +2213,7 @@ begin
   begin
     Rebuild;
     if (PreviousScroll >= 0) and (Area <> nil) then Area.Scroll := PreviousScroll;
+    {$ifndef android}Window.Invalidate;{$endif}
   end;
 end;
 
@@ -2216,6 +2245,9 @@ var
   S, Emoji: string;
   I: Integer;
 begin
+  {$ifndef android}
+  FocusedFPS := ApplicationProperties.LimitFPS;
+  {$endif}
   SetMultiByteConversionCodePage(CP_UTF8);
   S := '…‹’';
   for I := $a0 to $17f do S := S + UnicodeCharToString(I);
